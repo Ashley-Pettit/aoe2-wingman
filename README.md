@@ -106,4 +106,5 @@ Your settings and your record are saved separately, so you won't lose them.
 Both of these are in Settings:
 
 - **Loading screen cheat sheet.** A quick reminder about your civ and theirs while the game loads. It is off until you switch it on.
+- **Example map while loading.** A made up map of the same type, from a fresh random seed of its own, to drag around and zoom into while the game loads. It shows what the map type is like (wood lines, gold, hills, water), never your real map: the game's own seed is never read, and a hidden map gets no example. On by default; switch it off in Settings.
 - **Mod clash check.** Finds mods that are getting in each other's way.
