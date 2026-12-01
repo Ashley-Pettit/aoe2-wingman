@@ -12,7 +12,7 @@
 # Opponent openings: looks up your opponent's recent public games and reads how they opened in each.
 import os, sys, re, json, glob, time, zlib, struct, collections, threading, difflib, tempfile, io, shutil, math
 
-VERSION = 'v210'
+VERSION = 'v211'
 FROZEN = bool(getattr(sys, 'frozen', False))   # the Wingman.exe build: everything bundled, no pip, no .bat
 
 def clean_env():
@@ -1812,8 +1812,12 @@ def render_example(m, colours=None, seed=0):
     """The example map as a picture, turned to a diamond and squashed like the game's own minimap.
     Returns a Pillow image; the view crops and zooms into it."""
     import random
-    from PIL import Image, ImageDraw
-    G, terr, hill = m['G'], m['terr'], m['hill']
+    from PIL import Image
+    G = m['G']
+    if m.get('rgb'):                                           # a real map: the game's own colours, tile by tile
+        img = Image.new('RGB', (G, G)); img.putdata(m['rgb'])
+        return _ex_finish(img, m, colours)
+    terr, hill = m['terr'], m['hill']
     rng = random.Random(seed)
     # how high each hill tile sits: its distance in from the edge of its hill, so hills shade up to a top
     lift = [0] * (G * G)
@@ -1835,6 +1839,12 @@ def render_example(m, colours=None, seed=0):
         if r < 40 and g < 70 and rng.random() < 0.3: f *= 0.82        # forest: a speckle of darker trees
         data.append((min(255, int(r * f)), min(255, int(g * f)), min(255, int(b * f))))
     img = Image.new('RGB', (G, G)); img.putdata(data)
+    return _ex_finish(img, m, colours)
+
+def _ex_finish(img, m, colours=None):
+    """Scale the tiles up, put the resources and Town Centres on, then turn it to a diamond."""
+    from PIL import Image, ImageDraw
+    G = m['G']
     px = max(3, 960 // G)
     img = img.resize((G * px, G * px), Image.NEAREST)
     d = ImageDraw.Draw(img)
@@ -1851,6 +1861,122 @@ def render_example(m, colours=None, seed=0):
             d.rectangle([X, Y, X + px - 1, Y + px - 1], fill=EX_OBJ_COLOUR.get(kind, (255, 255, 255)))
     img = img.rotate(45, resample=Image.BICUBIC, expand=True, fillcolor=EX_BG)
     return img.resize((img.width, max(1, img.height // 2)), Image.LANCZOS)
+
+# ---------------------------------------------------------------- exact example: a real map from one of your past games
+# The game's own map maker cannot be copied, so for an exact map Wingman borrows one the game really made:
+# the start of one of your own finished games on the same map, read out of its recording (the same file the
+# game's replay viewer opens). Every tile, hill, tree line, gold and stone is exactly as the game laid it out.
+# Never the game you are loading: that recording is skipped, and so is any past game with the same seed
+# (a lobby with a fixed seed would otherwise show you this very map).
+EXACT_LOBBY = {}                 # recording path -> (modified, lobby settings): read once
+EXACT_TC_IDS = {109, 71, 141, 142}   # the Town Centre (its other parts, 618-620, are left out)
+
+MGZ_LOCK = threading.Lock()
+
+def ensure_mgz():
+    """The recording reader (mgz, an open source AoE2 replay library). Installed quietly the first time."""
+    with MGZ_LOCK: return _ensure_mgz()
+
+def _ensure_mgz():
+    try:
+        import mgz.fast.header  # noqa: F401
+        return True
+    except ImportError:
+        pass
+    if FROZEN: return False
+    try:
+        import subprocess, importlib, site
+        exe = sys.executable
+        if exe.lower().endswith('pythonw.exe'): exe = exe[:-11] + 'python.exe'
+        log('installing mgz so the loading screen can show a real map from a past game')
+        subprocess.run([exe, '-m', 'pip', 'install', '--user', '--disable-pip-version-check', '-q', 'mgz'],
+                       creationflags=0x08000000, timeout=300, capture_output=True)
+        usp = site.getusersitepackages()
+        if usp not in sys.path: sys.path.append(usp)
+        importlib.invalidate_caches()
+        import mgz.fast.header  # noqa: F401
+        return True
+    except Exception as e:
+        log('no mgz, the example map will be a sketch: %r' % (e,))
+        return False
+
+def _rec_header(path):
+    import warnings
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore')
+        from mgz.fast.header import parse
+        with open(path, 'rb') as h: return parse(h)
+
+def game_seed(path):
+    """The map seed of a recording, or None when it cannot be read."""
+    try: return _rec_header(path)['lobby']['seed']
+    except Exception as e:
+        log('seed read failed: %r' % (e,)); return None
+
+def past_games_on(resolved, size, skip):
+    """Your finished games on this map, newest first, same size first: [(path, modified)]."""
+    same, other = [], []
+    now = time.time()
+    for p, t in sorted(_replay_entries(), key=lambda x: -x[1])[:600]:
+        if p == skip or now - t < 120: continue                 # never the game that is loading now
+        got = EXACT_LOBBY.get(p)
+        if not got or got[0] != t:
+            try: lob = read_lobby(p)
+            except Exception: lob = None
+            got = EXACT_LOBBY[p] = (t, lob and (lob['resolved'], lob['selected'], lob.get('size')))
+        if not got[1]: continue
+        res, sel, sz = got[1]
+        if res != resolved: continue
+        (same if (not size or sz == size) else other).append((p, t))
+    return same + other
+
+def exact_map(path):
+    """A past game's map exactly as the game made it: terrain, height, resources and start spots."""
+    from mgz.reference import get_dataset
+    d = _rec_header(path)
+    G = int(d['map']['dimension'])
+    tiles = d['map']['tiles']
+    if not G or len(tiles) < G * G: return None
+    _id, ds = get_dataset(d['version'], d['mod'])
+    tset, oset = ds.get('terrain', {}), ds.get('objects', {})
+    hexc = lambda h: (int(h[1:3], 16), int(h[3:5], 16), int(h[5:7], 16))
+    pal = {}
+    def colour(t, how):
+        k = (t, how)
+        if k not in pal:
+            c = (tset.get(str(t)) or {}).get('colors') or {}
+            pal[k] = hexc(c[how]) if c.get(how) else _ex_colour(str((tset.get(str(t)) or {}).get('name', '')).upper())
+        return pal[k]
+    elev = [tl[1] for tl in tiles]
+    rgb = []
+    for c, tl in enumerate(tiles[:G * G]):
+        x, y = c % G, c // G
+        up = elev[c - G - 1] if x > 0 and y > 0 else elev[c]      # lit from the top, like the game's minimap
+        rgb.append(colour(tl[0], 'level' if elev[c] == up else ('up' if elev[c] > up else 'down')))
+    forest = set()
+    for c, tl in enumerate(tiles[:G * G]):
+        nm = str((tset.get(str(tl[0])) or {}).get('name', '')).upper().replace(' ', '_')
+        if any(w in nm for w in EX_TERRAIN[0][0]): forest.add(c)
+    objs = []
+    for pl in d['players']:
+        num_ = pl.get('number', 0)
+        tc_done = False
+        for o in pl.get('objects', []):
+            oid = o.get('object_id'); pos = o.get('position') or {}
+            x, y = int(pos.get('x', -1)), int(pos.get('y', -1))
+            if not (0 <= x < G and 0 <= y < G): continue
+            if num_ > 0:
+                if oid in EXACT_TC_IDS and not tc_done:
+                    tc_done = True; objs.append(('tc', x, y, max(0, num_ - 1)))
+                continue
+            nm = oset.get(str(oid)) or ''
+            nm = str(nm.get('name', '') if isinstance(nm, dict) else nm).upper()
+            if any(w in nm for w in EX_SKIP): continue
+            kind = 'herd' if oid in HERD_IDS else next((k for k, ws in EX_KINDS if any(w in nm for w in ws)), None)
+            if kind is None or kind == 'tc': continue
+            if kind == 'tree' and (y * G + x) in forest: continue    # trees in a forest are the forest
+            objs.append((kind, x, y, None))
+    return dict(G=G, rgb=rgb, objs=objs, seed=(d.get('lobby') or {}).get('seed'))
 
 # ---------------------------------------------------------------- text
 def clean(t):
@@ -9500,6 +9626,7 @@ def main():
     def first_scan():
         try:
             ensure_pillow()
+            if load_settings().get('example_map_loading', True): ensure_mgz()   # ready before the first loading screen
             repair_results()
             backfill(maps, strings, me)
             fill_results(me)
@@ -9526,28 +9653,64 @@ def main():
             try: w_.destroy()
             except tk.TclError: pass
 
-    def show_example(geo, key_, mname, script, size, nplayers):
-        """A free look map for the loading screen: a made up layout of this map TYPE, from a brand new
-        random seed of its own (never the game's), so it shows what the map is like, not this game's map."""
+    def show_example(geo, key_, mname, script, size, nplayers, resolved=None, cur=None):
+        """A free look map for the loading screen. Exact when it can be: the real map from one of your own
+        past games on this map type (never this game, never one with this game's seed). Otherwise a sketch
+        from the map script with a fresh random seed of its own."""
         if ex['key'] == key_ and ex['win'] is not None: return      # already up for this game
         hide_example()
         ex['key'] = key_
         gen = ex['gen']
         view = {'img': None, 'z': 1.0, 'cx': 0.0, 'cy': 0.0, 'drag': None, 'busy': False, 'photo': None}
 
+        past = {'list': None, 'next': 0, 'seed': None}
+
+        def exact_next():
+            """(picture, caption) from the next of your past games on this map, or None."""
+            if resolved is None or not ensure_mgz(): return None
+            if past['list'] is None:
+                past['seed'] = game_seed(cur) if cur else None
+                if past['seed'] is None:          # this game's seed unread: can't rule a fixed seed out, so sketch
+                    past['list'] = []; return None
+                import random
+                lst = past_games_on(resolved, size, cur)[:40]
+                random.shuffle(lst)
+                past['list'] = lst
+            lst = past['list']
+            for _ in range(len(lst)):
+                p_, t_ = lst[past['next'] % len(lst)]; past['next'] += 1
+                try:
+                    m = exact_map(p_)
+                    if not m or m.get('seed') is None or m['seed'] == past['seed']: continue
+                    when = time.strftime('%d %b %Y', time.localtime(t_)).lstrip('0')
+                    more = (' %d of your past games on it: New example shows another.' % len(lst)) if len(lst) > 1 else ''
+                    return (render_example(m, game_colours()[0]),
+                            'The real %s from your game on %s, exactly as the game made it. Not this game.%s '
+                            'Drag to look around, scroll to zoom, double click to reset.' % (mname, when, more))
+                except Exception as e:
+                    log('exact map %s: %r' % (os.path.basename(p_), e))
+            return None
+
         def make(then):
-            """Build a fresh example off the main thread, then hand the picture to `then` on it."""
+            """Build the next example off the main thread, then hand (picture, caption) to `then` on it."""
             import random
             seed = random.SystemRandom().getrandbits(48)            # fresh every time, nothing to do with the game
             def work():
-                pic = None
-                try:
-                    m = example_map(INST[0], script, size, nplayers, seed)
-                    if m: pic = render_example(m, game_colours()[0], seed)
-                except Exception as e:
-                    log('example map failed: %r' % (e,))
+                got = None
+                try: got = exact_next()
+                except Exception as e: log('exact example failed: %r' % (e,))
+                if got is None:
+                    try:
+                        m = example_map(INST[0], script, size, nplayers, seed)
+                        if m:
+                            got = (render_example(m, game_colours()[0], seed),
+                                   'A sketch of %s from the map script with a fresh random seed. You have no past game '
+                                   'on this map yet to show it exactly. Your real map will be different. Drag to look '
+                                   'around, scroll to zoom, double click to reset.' % mname)
+                    except Exception as e:
+                        log('example map failed: %r' % (e,))
                 def back():
-                    if gen == ex['gen'] and pic is not None: then(pic)
+                    if gen == ex['gen'] and got is not None: then(got)
                 try: root.after(0, back)
                 except Exception: pass
             threading.Thread(target=work, daemon=True).start()
@@ -9576,11 +9739,10 @@ def main():
                 return b_
             btn(top, 'Close', hide_example).pack(side='right')
             btn(top, 'New example', reroll).pack(side='right', padx=(0, 6))
-            tk.Label(band, text='A made up %s from a fresh random seed, so you can see what this map type is like. '
-                                'Your real map will be different. Drag to look around, scroll to zoom, '
-                                'double click to reset.' % mname,
-                     fg=MUT, bg=PANEL, font=F_SMALL, anchor='w', justify='left',
-                     wraplength=max(200, bw - 60)).pack(fill='x', pady=(3, 0))
+            cap = tk.Label(band, text='', fg=MUT, bg=PANEL, font=F_SMALL, anchor='w', justify='left',
+                           wraplength=max(200, bw - 60))
+            cap.pack(fill='x', pady=(3, 0))
+            view['cap'] = cap
             foot = tk.Frame(inner, bg=INK); foot.pack(side='bottom', fill='x', pady=(6, 0))
             for k_, label_ in EX_LEGEND:
                 sw = tk.Frame(foot, bg='#%02x%02x%02x' % EX_OBJ_COLOUR[k_], width=8, height=8,
@@ -9657,8 +9819,10 @@ def main():
             view['redraw'], view['reset'] = later, reset
             show(pic)
 
-        def show(pic):
-            view['img'] = pic
+        def show(got):
+            view['img'] = got[0]
+            try: view['cap'].config(text=got[1])
+            except Exception: pass
             view.get('reset', lambda: None)()
 
         def reroll():
@@ -9864,7 +10028,8 @@ def main():
                         exg = green
                     else:                                       # the whole middle of the loading screen
                         exg = (green[0], green[1], green[2], int((THEIRS + TH - YOURS) * s_))
-                    show_example(exg, (f, mname), mname, script_, size_, len(players) or 2)
+                    show_example(exg, (f, mname), mname, script_, size_, len(players) or 2,
+                                 resolved=res_, cur=f if lob else None)
             if mname and want_map:
                 map_rec = short_record([g for g in load_stats()['games'] if g.get('map') == mname])
                 tips_ = map_tips(mname)
