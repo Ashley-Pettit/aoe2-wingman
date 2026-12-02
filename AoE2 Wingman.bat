@@ -12,7 +12,7 @@
 # Opponent openings: looks up your opponent's recent public games and reads how they opened in each.
 import os, sys, re, json, glob, time, zlib, struct, collections, threading, difflib, tempfile, io, shutil, math
 
-VERSION = 'v215'
+VERSION = 'v216'
 FROZEN = bool(getattr(sys, 'frozen', False))   # the Wingman.exe build: everything bundled, no pip, no .bat
 
 def clean_env():
@@ -1639,6 +1639,9 @@ def _example_from(folder, path, size, players, seed):
 
     is_water = lambda k: any(w in names.get(k, '') for w in ('WATER', 'SHALLOW', 'OCEAN', 'SEA', 'RIVER', 'LAKE', 'POND', 'REEF'))
     is_forest = lambda k: any(w in names.get(k, '') for w in EX_TERRAIN[0][0])
+    def is_forest_id(k):                 # by what the number really is: scripts name plain grass things like STRAGGLER_FOREST
+        art = game_art()
+        return is_forest_name(art.terrain(k)[0]) if art and isinstance(k, int) else is_forest(k)
     land_n = [100]
     own = {}                             # each player's land tiles, looked up once
     def owned(p):
@@ -1801,6 +1804,27 @@ def _example_from(folder, path, size, players, seed):
         except Exception as e:
             log('example map: skipped %s: %r' % (tl, e))
     make_spots()                         # no Town Centre in the script (Nomad): none is drawn
+    # Newer scripts lay stand-in ground and swap it for the real thing later, in steps a sketch can't follow.
+    # Left as it is, that shows as black patches, bare starts and no wood at all, which no map has.
+    sub = lambda k: 'PLACEHOLDER' in names.get(k, '') or (isinstance(k, int) and k in (84, 85, 86, 87, 93, 94, 97, 98, 99))
+    real = collections.Counter(k for k in terr if not sub(k) and not is_water(k) and not is_forest_id(k)).most_common(1)
+    if real and any(sub(k) for k in set(terr)): terr[:] = [real[0][0] if sub(k) else k for k in terr]
+    if spots and not any(o[0] == 'tc' for o in objs) and 'nomad' not in os.path.basename(path).lower():
+        for p, (x, y) in enumerate(spots):
+            objs.append(('tc', x, y, p))
+            for yy in range(y - 2, y + 2):
+                for xx in range(x - 2, x + 2):
+                    if 0 <= xx < G and 0 <= yy < G: occ[yy * G + xx] = 1
+    if sum(1 for k in terr if is_forest_id(k)) < N * 0.03:
+        wood = fl.consts.get('BASE_FOREST', 10)
+        if not (isinstance(wood, int) and is_forest_id(wood)): wood = 10
+        names.setdefault(wood, 'FOREST')
+        busy = {(c + dx + dy * G) for c in range(N) if occ[c] for dx in (-1, 0, 1) for dy in (-1, 0, 1)}
+        free = lambda c: not is_water(terr[c]) and c not in busy and not near_player(c, 11 * s)
+        for _ in range(int(N / 600.0)):
+            c = rng.randrange(N)
+            if free(c):
+                for q in blob([c], rng.randint(25, 85), free): terr[q] = wood
     return dict(G=G, size=size, terr=terr, hill=bytes(hill), objs=objs, names=names, spots=spots, players=players)
 
 def _ex_colour(name):
@@ -1808,18 +1832,9 @@ def _ex_colour(name):
         if any(w in name for w in words): return col
     return EX_GRASS
 
-def render_example(m, colours=None, seed=0):
-    """The example map as a picture, turned to a diamond and squashed like the game's own minimap.
-    Returns a Pillow image; the view crops and zooms into it."""
-    import random
-    from PIL import Image
-    G = m['G']
-    if m.get('rgb'):                                           # a real map: the game's own colours, tile by tile
-        img = Image.new('RGB', (G, G)); img.putdata(m['rgb'])
-        return _ex_finish(img, m, colours)
-    terr, hill = m['terr'], m['hill']
-    rng = random.Random(seed)
-    # how high each hill tile sits: its distance in from the edge of its hill, so hills shade up to a top
+def ex_lift(m):
+    """How high each hill tile of a sketch sits: its distance in from the edge of its hill, so hills rise to a top."""
+    G, hill = m['G'], m['hill']
     lift = [0] * (G * G)
     q = collections.deque(c for c in range(G * G) if hill[c] and any(
         not hill[nb] for nb in (c - 1, c + 1, c - G, c + G) if 0 <= nb < G * G))
@@ -1829,6 +1844,23 @@ def render_example(m, colours=None, seed=0):
         for nb in (c - 1, c + 1, c - G, c + G):
             if 0 <= nb < G * G and hill[nb] and not lift[nb]:
                 lift[nb] = lift[c] + 1; q.append(nb)
+    return lift
+
+def render_example(m, colours=None, seed=0):
+    """The example map as a picture to look around (Painted): painted with the game's own artwork, or drawn flat,
+    squashed to a diamond like the minimap, when that can't be read."""
+    import random
+    from PIL import Image
+    try:
+        got = paint_map(m, colours)
+        if got: return got
+    except Exception as e: log('could not paint the map, drawing it flat: %r' % (e,))
+    G = m['G']
+    if m.get('rgb'):                                           # a real map: the game's own colours, tile by tile
+        img = Image.new('RGB', (G, G)); img.putdata(m['rgb'])
+        return _ex_finish(img, m, colours)
+    terr, lift = m['terr'], ex_lift(m)
+    rng = random.Random(seed)
     cols = {}
     data = []
     for c in range(G * G):
@@ -1843,18 +1875,20 @@ def render_example(m, colours=None, seed=0):
 
 EX_GROUP = {'gold': 2.5, 'stone': 2.5, 'berries': 2.5, 'relic': 0.5, 'fish': 3.0,
             'herd': 4.0, 'deer': 4.5, 'boar': 3.0}           # how close two of a kind are to count as one lot
-EX_NAMES = {'gold': ('Gold', 'Gold'), 'stone': ('Stone', 'Stone'), 'berries': ('Berries', 'Berries'),
-            'herd': ('Sheep', 'Sheep'), 'deer': ('Deer', 'Deer'), 'boar': ('Boar', 'Boar'),
-            'relic': ('Relic', 'Relics'), 'fish': ('Fish', 'Fish')}
+EX_NAMES = {'gold': 'Gold', 'stone': 'Stone', 'berries': 'Berries', 'herd': 'Sheep', 'deer': 'Deer', 'boar': 'Boar',
+            'relic': 'Relic', 'fish': 'Fish'}
 EX_AREA = 32                                                    # tiles around a Town Centre counted as its start
 
-EX_MARK = {   # kind -> (shape, fill, outline)
+EX_MARK = {   # kind -> (shape, fill, outline), for when the game's own pictures can't be read
     'gold': ('square', (250, 204, 40), (40, 30, 0)), 'stone': ('square', (184, 188, 194), (30, 30, 30)),
     'berries': ('circle', (222, 80, 214), (40, 0, 40)), 'herd': ('circle', (255, 255, 255), (20, 20, 20)),
     'deer': ('triangle', (226, 178, 120), (40, 24, 8)), 'boar': ('diamond', (196, 70, 40), (255, 235, 220)),
     'relic': ('diamond', (255, 255, 255), (120, 60, 160)), 'fish': ('circle', (130, 220, 255), (10, 40, 70)),
 }
-_EX_FONTS = {}
+EX_EDGE = {'gold': (255, 206, 40), 'stone': (200, 206, 214), 'berries': (236, 84, 84), 'herd': (246, 240, 226),
+           'deer': (214, 160, 92), 'boar': (190, 96, 52), 'relic': (206, 130, 255), 'fish': (120, 214, 255)}
+EX_ORDER = ('gold', 'stone', 'boar', 'berries', 'herd', 'deer', 'relic', 'fish')      # who gets the best spot for its label
+_EX_FONTS, _EX_PICS = {}, {}
 
 def ex_font(size):
     """A bold font for the counts, from Windows when it is there."""
@@ -1867,28 +1901,68 @@ def ex_font(size):
         _EX_FONTS[size] = f or ImageFont.load_default()
     return _EX_FONTS[size]
 
+def ex_wide(text, font):
+    try: return int(font.getlength(text) + 0.99)
+    except AttributeError: return 7 * len(text)
+
 def ex_icon(d, kind, x, y, r):
-    """One resource marker, centred on x, y, about 2r across."""
+    """One plain resource marker, centred on x, y, about 2r across."""
     shape, fill, line = EX_MARK.get(kind, ('circle', (255, 255, 255), (0, 0, 0)))
     w = 2 if r >= 6 else 1
-    if shape == 'square': d.rectangle([x - r * 0.85, y - r * 0.85, x + r * 0.85, y + r * 0.85], fill=fill, outline=line, width=w)
+    if kind == 'fish' and r >= 5:
+        d.polygon([(x + r * 0.35, y), (x + r * 1.1, y - r * 0.6), (x + r * 1.1, y + r * 0.6)], fill=fill)
+        d.ellipse([x - r * 1.1, y - r * 0.55, x + r * 0.65, y + r * 0.55], fill=fill)
+        d.ellipse([x - r * 0.75, y - r * 0.25, x - r * 0.45, y + r * 0.05], fill=line)
+    elif shape == 'square': d.rectangle([x - r * 0.85, y - r * 0.85, x + r * 0.85, y + r * 0.85], fill=fill, outline=line, width=w)
     elif shape == 'triangle': d.polygon([(x, y - r), (x + r, y + r * 0.8), (x - r, y + r * 0.8)], fill=fill, outline=line)
     elif shape == 'diamond': d.polygon([(x, y - r * 1.1), (x + r, y), (x, y + r * 1.1), (x - r, y)], fill=fill, outline=line)
     else: d.ellipse([x - r, y - r, x + r, y + r], fill=fill, outline=line, width=w)
 
-def ex_legend_icon(kind, r=6):
-    from PIL import Image, ImageDraw
-    im = Image.new('RGB', (2 * r + 4, 2 * r + 4), EX_BG)
-    ex_icon(ImageDraw.Draw(im), kind, r + 2, r + 2, r)
+def ex_pic(kind, oid, px):
+    """A resource's own picture out of the game, px tall at most and half as wide again: a sheep, a pile of gold...
+    The plain marker when it can't be read."""
+    key = (kind, oid, px)
+    if key not in _EX_PICS:
+        from PIL import Image, ImageDraw, ImageEnhance
+        im = None
+        art = GAME_ART.get('art')
+        if art and kind != 'fish':
+            try:
+                spr = art.objects.get(oid, (0, '', 0))[1]
+                fr = art.sheet(spr, {0}).get(0) if spr else None
+                if fr:
+                    im = fr[0][0]; im = im.crop(im.getbbox())
+                    k = min(px * 1.5 / im.width, px / float(im.height))
+                    im = im.convert('RGBa').resize((max(1, int(im.width * k)), max(1, int(im.height * k))),
+                                                   Image.LANCZOS).convert('RGBA')
+                    lift = {'gold': (1.7, 1.5), 'boar': (1.1, 1.7), 'stone': (1.0, 1.1), 'berries': (1.5, 1.35)}.get(kind, (1.1, 1.2))
+                    a = im.getchannel('A'); rgb = ImageEnhance.Brightness(ImageEnhance.Color(im.convert('RGB')).enhance(lift[0])).enhance(lift[1])
+                    im = rgb.convert('RGBA'); im.putalpha(a)
+            except Exception as e: log('picture of %s: %r' % (kind, e)); im = None
+        if im is None:
+            im = Image.new('RGBA', (px, px), (0, 0, 0, 0)); ex_icon(ImageDraw.Draw(im), kind, px / 2.0, px / 2.0, px * 0.42)
+        _EX_PICS[key] = im
+    return _EX_PICS[key]
+
+def ex_legend_icon(kind, px=15, bg=EX_BG):
+    from PIL import Image
+    pic = ex_pic(kind, {'gold': 66, 'stone': 102, 'berries': 59, 'herd': 594, 'deer': 65, 'boar': 48, 'relic': 285}.get(kind, 0), px)
+    im = Image.new('RGB', (pic.width + 2, px + 2), bg)
+    im.paste(pic, (1, 1 + (px - pic.height) // 2), pic)
     return im
 
+def ex_called(kind, oid):
+    """'Capybara' rather than 'Sheep' when that is what it is."""
+    art = GAME_ART.get('art')
+    return (art.name(oid) if art and kind in ('herd', 'deer', 'boar', 'fish') else '') or EX_NAMES[kind]
+
 def ex_lots(m):
-    """The resources as lots (a gold mine, a pair of sheep, a deer herd): [(kind, x, y, count)] in tiles,
-    the middle of each lot. Shown as one marker with its count, so you can see at a glance what is where."""
+    """The resources as lots (a gold mine, a pair of sheep, a deer herd): [(kind, x, y, count, object)] in tiles,
+    the middle of each lot. Shown as one label with its count, so you can see at a glance what is where."""
     by = collections.defaultdict(list)
     for o in m['objs']:
         kind, x, y = o[:3]
-        if kind in EX_GROUP: by[kind].append((x + 0.5, y + 0.5))
+        if kind in EX_GROUP: by[kind].append((x + 0.5, y + 0.5, o[4] if len(o) > 4 else 0))
     out = []
     for kind, pts in by.items():
         r2 = EX_GROUP[kind] ** 2
@@ -1896,11 +1970,13 @@ def ex_lots(m):
         while left:
             grp = [left.pop()]; i = 0
             while i < len(grp):                                 # everything joined to the lot by a short hop
-                gx, gy = pts[grp[i]]
+                gx, gy = pts[grp[i]][:2]
                 near = [j for j in left if (pts[j][0] - gx) ** 2 + (pts[j][1] - gy) ** 2 <= r2]
                 for j in near: left.remove(j)
                 grp += near; i += 1
-            out.append((kind, sum(pts[j][0] for j in grp) / len(grp), sum(pts[j][1] for j in grp) / len(grp), len(grp)))
+            out.append((kind, sum(pts[j][0] for j in grp) / len(grp), sum(pts[j][1] for j in grp) / len(grp), len(grp),
+                        pts[grp[0]][2]))
+    out.sort(key=lambda t: (EX_ORDER.index(t[0]), t[2], t[1]))
     return out
 
 def ex_starts(m):
@@ -1916,33 +1992,141 @@ def ex_starts(m):
     out.sort(key=lambda t: t[3] != 'You')
     return out
 
-def ex_start_summary(starts, lots):
-    """What sat in each start, nearest first: 'Sheep 4 at the TC, 2 at 19 tiles, 2 at 23'. One line per start."""
-    lines = []
-    for sx, sy, _p, label in starts:
+def ex_start_title(label):
+    return 'Your start' if label == 'You' else 'Their start' if label == 'Them' else 'Start ' + label[1:]
+
+def ex_start_rows(starts, lots):
+    """What sat in each start, nearest first: for each, [(kind, object, how many, '4 by the TC, 2 at 19, 2 at 23')]."""
+    out = []
+    for sx, sy, _p, _label in starts:
         mine = collections.defaultdict(list)
-        for kind, x, y, n in lots:
+        for kind, x, y, n, oid in lots:
             d = math.hypot(x - sx, y - sy)
             if d > EX_AREA: continue
             if min(math.hypot(x - ox, y - oy) for ox, oy, _q, _l in starts) < d - 0.01: continue   # someone else's
-            mine[kind].append((d, n))
-        bits = []
+            mine[kind].append((d, n, oid))
+        rows = []
         for kind in ('herd', 'boar', 'deer', 'berries', 'gold', 'stone', 'relic'):
             if not mine[kind]: continue
-            near = collections.OrderedDict()                # lots the same distance out read as one: '2 at 18 tiles'
-            for d, n in sorted(mine[kind]):
-                key_ = 'by the TC' if d < 10 else 'at %d tiles' % round(d)
+            near = collections.OrderedDict()                # lots the same distance out read as one: '2 at 18'
+            for d, n, _o in sorted(mine[kind]):
+                key_ = 'by the TC' if d < 10 else 'at %d' % round(d)
                 near[key_] = near.get(key_, 0) + n
             parts = ['%d %s' % (n, w) for w, n in near.items()]
-            bits.append('%s: %s' % (EX_NAMES[kind][0], ', '.join(parts)))
-        if bits:
-            lines.append('%s.  %s' % ('Your start' if label == 'You' else 'Start ' + label[1:] if label[0] == 'P'
-                                      else 'Their start', '   \u00b7   '.join(bits)))
-    return lines
+            more = len(parts) - 4
+            rows.append((kind, sorted(mine[kind])[0][2], sum(n for _d, n, _o in mine[kind]),
+                         ', '.join(parts[:4]) + (' and %d more' % more if more > 0 else '')))
+        out.append(rows)
+    return out
+
+def ex_info(info, m, at, ring, size):
+    """What the view writes on top of a picture: the lots, the starts and what is in each. at: a tile spot to its
+    place in the picture."""
+    lots, starts = ex_lots(m), ex_starts(m)
+    info['lots'] = []
+    for kind, x, y, n, oid in lots:
+        near = min(((math.hypot(x - s[0], y - s[1]), s[3]) for s in starts), default=None)
+        away = '' if not near else 'by %s Town Centre' % ('your' if near[1] == 'You' else 'their' if near[1] == 'Them' else "%s's" % near[1]) \
+            if near[0] < 10 else '%d tiles from %s Town Centre' % (round(near[0]), 'your' if near[1] == 'You' else
+                                                                  'their' if near[1] == 'Them' else "%s's" % near[1])
+        info['lots'].append((kind,) + tuple(at(x, y)) + (n, oid, away))
+    info['starts'] = [tuple(at(x, y)) + (p, label) for x, y, p, label in starts]
+    info['ring'] = ring                                         # how far a start reaches, across and down
+    info['rows'] = ex_start_rows(starts, lots)
+    info['size'] = size
+
+def ex_card(title, colour, rows):
+    """A start's resources on a card: its name, then a picture, the total and where they were."""
+    from PIL import Image, ImageDraw
+    fb, fs, ft = ex_font(14), ex_font(12), ex_font(15)
+    lines = [(kind, oid, '%d' % n, ex_called(kind, oid), where) for kind, oid, n, where in rows]
+    w = max([ex_wide(title, ft) + 30] + [70 + ex_wide(nm, fs) + 8 + ex_wide(wh, fs) for _k, _o, _n, nm, wh in lines]) + 14
+    h = 34 + 23 * len(lines) + (20 if lines else 0)
+    im = Image.new('RGB', (w, h), (28, 23, 15)); d = ImageDraw.Draw(im)
+    d.rectangle([0, 0, w - 1, h - 1], outline=(109, 82, 34))
+    d.rectangle([1, 1, 6, h - 2], fill=colour)
+    d.text((16, 7), title, font=ft, fill=(240, 215, 150))
+    y = 33
+    for kind, oid, n, nm, wh in lines:
+        pic = ex_pic(kind, oid, 18)
+        im.paste(pic, (14 + (28 - pic.width) // 2, y + (20 - pic.height) // 2), pic)
+        d.text((68 - ex_wide(n, fb), y), n, font=fb, fill=(255, 255, 255))
+        d.text((76, y + 2), nm, font=fs, fill=(233, 220, 192))
+        d.text((76 + ex_wide(nm, fs) + 8, y + 2), wh, font=fs, fill=(162, 147, 122))
+        y += 23
+    if lines: d.text((16, y), 'Distances are tiles from the Town Centre', font=ex_font(10), fill=(124, 111, 92))
+    return im
+
+def ex_marks(out, info, box, sc, z, pcols, off=(), card=None):
+    """Everything written on the view: each start's area and name, a label on every lot of resources with its own
+    picture and how many, and what is in the starts. Always a size you can read, however far in or out you are.
+    Returns where the labels ended up: [(left, top, right, bottom, lot)]."""
+    from PIL import ImageDraw
+    d = ImageDraw.Draw(out)
+    W_, H_ = out.size
+    scr = lambda X, Y: ((X - box[0]) * sc, (Y - box[1]) * sc)
+    rx, ry = info.get('ring', (0, 0))
+    col_of = lambda p: pcols[p % len(pcols)] if isinstance(p, int) else '#ffffff'
+    for X, Y, p, label in info.get('starts', []):
+        x, y = scr(X, Y)
+        a, b = rx * sc, ry * sc
+        for w, c in ((4, (0, 0, 0)), (2, col_of(p))):           # dashes, dark under bright, so they show on any ground
+            for i in range(0, 360, 8): d.arc([x - a, y - b, x + a, y + b], i, i + 5, fill=c, width=w)
+    tile = rx * sc / EX_AREA                                    # how big a tile is on the screen: room for the labels
+    px = 12 if tile < 6.8 else 16 if tile < 18 else 19 if tile < 40 else 23
+    f = ex_font(min(18, max(11, px - 2)))
+    placed, hits = [], []
+    ban = []                                                    # the names of the starts go first: nothing covers them
+    ft = ex_font(14)
+    for X, Y, p, label in info.get('starts', []):
+        x, y = scr(X, Y); up = max(14, 150 * sc)
+        tw = ex_wide(label, ft)
+        ban.append((int(x - tw / 2) - 7, int(y - up) - 20, int(x + tw / 2) + 7, int(y - up), x, y, p, label))
+        placed.append(ban[-1][:4])
+        placed.append((x - 60 * sc - 8, y - 40 * sc - 6, x + 60 * sc + 8, y + 40 * sc + 6))
+    for lot in info.get('lots', []):
+        kind, X, Y, n, oid, _away = lot
+        if kind in off: continue
+        x, y = scr(X, Y)
+        if not (-20 < x < W_ + 20 and -20 < y < H_ + 30): continue
+        if kind == 'fish' and z < 2:                            # the sea is full of them: a dot until you zoom in
+            ex_icon(d, kind, x, y, 2); continue
+        pic = ex_pic(kind, oid, px)
+        num = str(n) if n > 1 else ''
+        w = pic.width + 8 + (ex_wide(num, f) + 3 if num else 0); h = px + 6
+        lift = max(9, 26 * sc)
+        best = None
+        for dx, dy in ((0, -lift - h), (w * 0.6, -lift - h), (-w * 0.6, -lift - h), (w * 0.5 + 8, -h / 2.0), (-w * 0.5 - 8, -h / 2.0),
+                       (0, lift * 0.7), (0, -lift - 2 * h - 2), (w * 0.8, lift * 0.7), (-w * 0.8, lift * 0.7)):
+            r = (int(x + dx - w / 2), int(y + dy), int(x + dx + w / 2), int(y + dy + h))
+            if best is None: best = r
+            if not any(r[0] < q[2] and r[2] > q[0] and r[1] < q[3] and r[3] > q[1] for q in placed): best = r; break
+        r = best; placed.append(r); hits.append(r + (lot,))
+        edge = EX_EDGE[kind]
+        d.line([(x, y), ((r[0] + r[2]) / 2.0, r[3] - 2 if r[3] <= y + h / 2.0 else r[1] + 2)], fill=edge, width=1)
+        d.ellipse([x - 2, y - 2, x + 2, y + 2], fill=edge, outline=(0, 0, 0))
+        d.rounded_rectangle(r, 5, fill=(30, 25, 17), outline=edge, width=2 if px > 12 else 1)
+        out.paste(pic, (r[0] + 4, r[1] + 3 + (px - pic.height) // 2), pic)
+        if num: d.text((r[0] + 6 + pic.width, (r[1] + r[3]) / 2.0), num, fill=(255, 255, 255), font=f, anchor='lm')
+    for l, t, r_, b, x, y, p, label in ban:
+        if y - b < 60: d.line([(x, y), (x, b)], fill=col_of(p), width=2)
+        d.rounded_rectangle([l, t, r_, b], 4, fill=col_of(p), outline=(255, 255, 255))
+        d.text(((l + r_) / 2.0, (t + b) / 2.0), label, fill=(255, 255, 255), font=ft, anchor='mm', stroke_width=2, stroke_fill=(0, 0, 0))
+    starts, rows = info.get('starts', []), info.get('rows', [])
+    show = []
+    if card is not None and card < len(starts): show = [card]
+    elif z <= 1.3: show = [0, 1] if len(starts) == 2 else [0] if starts and starts[0][3] == 'You' else []
+    for i, k in enumerate(show):
+        if not rows[k]: continue
+        c = ex_card(ex_start_title(starts[k][3]), col_of(starts[k][2]), rows[k])
+        # with the whole map in view it goes in the empty corner, if it fits there without covering any of the map
+        if card is None and abs(c.width + 4 - W_ / 2.0) / (info['size'][0] * sc / 2.0) + abs(c.height + 4 - H_ / 2.0) / (info['size'][1] * sc / 2.0) < 0.97: continue
+        out.paste(c, (4 if i == 0 else W_ - c.width - 4, 4))
+    return hits
 
 def _ex_finish(img, m, colours=None):
     """Scale the tiles up, put the resources and Town Centres on, then turn it to a diamond.
-    The picture carries its markers in .info: the view draws them on top at a size you can always read."""
+    What is written on it is in .info: the view draws that on top at a size you can always read."""
     from PIL import Image, ImageDraw
     G = m['G']
     px = max(4, 1600 // G)
@@ -1968,20 +2152,464 @@ def _ex_finish(img, m, colours=None):
     def at(x, y):                                               # a tile spot to where it sits in the picture
         du, dv = x * px - S / 2.0, y * px - S / 2.0
         return W / 2.0 + (du + dv) * k, (H / 2.0 + (dv - du) * k) * sy
-    lots = ex_lots(m)
-    starts = ex_starts(m)
-    img.info['lots'] = [(kind,) + at(x, y) + (n,) for kind, x, y, n in lots]
-    img.info['starts'] = [at(x, y) + (p, label) for x, y, p, label in starts]
-    img.info['ring'] = (EX_AREA * px, EX_AREA * px * sy)        # how far a start reaches, across and down
-    img.info['summary'] = ex_start_summary(starts, lots)
-    return img
+    out = Painted(img, 1.0, img.size)
+    ex_info(out.info, m, at, (EX_AREA * px, EX_AREA * px * sy), out.size)
+    return out
+
+# ---------------------------------------------------------------- the example map, painted with the game's own artwork
+# The ground textures, trees, gold, animals and Town Centres come straight out of your AoE2 folder, so the map looks
+# like the game does. Nothing is copied or sent anywhere: the files are read when a map is drawn. What each terrain and
+# object number is comes from the game's own data file, so new maps and animals work without a new Wingman.
+# No game folder, or a file an update changed: the older flat drawing (render_example) is used instead.
+ART_CLASS = {32: 'gold', 8: 'stone', 7: 'berries', 58: 'herd', 9: 'deer', 42: 'relic', 5: 'fish', 33: 'fish', 15: 'tree',
+             34: 'cliff', 14: 'decor', 63: 'decor', 10: 'beast'}
+ART_FOREST = [('PINE', 350), ('PALM DESERT', 351), ('LUSH BAMBOO', 1984), ('BAMBOO', 348), ('RAINFOREST', 1146), ('JUNGLE', 414),
+              ('SNOW AUTUMN', 1249), ('SNOW', 413), ('AUTUMN', 1248), ('BAOBAB', 1052), ('ACACIA', 1063), ('DRAGON', 1051),
+              ('MEDITERRANEAN', 1348), ('DEAD', 1250), ('OAK BUSH', 349), ('BUSH', 1053), ('MANGROVE', 1144), ('REEDS', 1350),
+              ('BIRCH', 1717), ('SPRUCE', 2731), ('PALM', 351), ('FOREST', 411)]
+ART_KIND_ID = {'gold': 66, 'stone': 102, 'berries': 59, 'herd': 594, 'deer': 65, 'boar': 48, 'relic': 285, 'fish': 456,
+               'tree': 349}
+ART_STEP = 24                                 # how far up the screen one level of height lifts the ground, in the game's pixels
+ART_TEX = 10                                  # tiles one ground texture covers before it repeats
+
+def is_forest_name(name):
+    n = name.upper().strip()
+    return n.startswith('FOREST') or n.endswith('FOREST') or n in ('JUNGLE', 'BAMBOO', 'PALM DESERT')
+
+def _sld_blocks(data, n, rgb):
+    """n blocks of 8 bytes, each 4 by 4 pixels, unpacked: (n, 4, 4, 4) colour or (n, 4, 4) grey."""
+    import numpy as np
+    b = np.frombuffer(data, np.uint8, n * 8).reshape(n, 8).astype(np.int32)
+    if rgb:
+        c0, c1 = b[:, 0] | b[:, 1] << 8, b[:, 2] | b[:, 3] << 8
+        wide = lambda c: np.stack([(c >> 11) * 255 // 31, (c >> 5 & 63) * 255 // 63, (c & 31) * 255 // 31], 1)
+        e0, e1 = wide(c0), wide(c1); big = (c0 > c1)[:, None]
+        pal = np.zeros((n, 4, 4), np.int32); pal[:, :3, 3] = 255
+        pal[:, 0, :3] = e0; pal[:, 1, :3] = e1
+        pal[:, 2, :3] = np.where(big, (2 * e0 + e1) // 3, (e0 + e1) // 2)
+        pal[:, 3, :3] = np.where(big, (e0 + 2 * e1) // 3, 0); pal[:, 3, 3] = np.where(big[:, 0], 255, 0)
+        bits = b[:, 4] | b[:, 5] << 8 | b[:, 6] << 16 | b[:, 7] << 24
+        idx = (bits[:, None] >> (2 * np.arange(16))) & 3
+        return pal[np.arange(n)[:, None], idx].reshape(n, 4, 4, 4).astype(np.uint8)
+    c0, c1 = b[:, 0], b[:, 1]; big = c0 > c1
+    pal = np.zeros((n, 8), np.int32); pal[:, 0] = c0; pal[:, 1] = c1
+    for k in range(2, 8):
+        pal[:, k] = np.where(big, ((8 - k) * c0 + (k - 1) * c1) // 7,
+                             ((6 - k) * c0 + (k - 1) * c1) // 5 if k < 6 else (0 if k == 6 else 255))
+    v = sum(b[:, 2 + i].astype(np.int64) << (8 * i) for i in range(6))
+    idx = (v[:, None] >> (3 * np.arange(16))) & 7
+    return pal[np.arange(n)[:, None], idx].reshape(n, 4, 4).astype(np.uint8)
+
+def read_sld(path, want):
+    """Frames of one of the game's sprites: {number: {0: picture, 1: shadow, 4: player colour}}, each with where it
+    sits from the spot it stands on, as (array, left, up)."""
+    import numpy as np
+    with open(path, 'rb') as f: h = f.read()
+    if h[:4] != b'SLDX': raise ValueError('not a sprite')
+    n_ = struct.unpack_from('<H', h, 6)[0]
+    p, out, prev = 16, {}, {}
+    want = {w % max(1, n_) for w in want}
+    for num in range(max(want) + 1):
+        _cw, _ch, hx, hy, has, _u, _i = struct.unpack_from('<HHhhBBH', h, p); p += 12
+        got, box = {}, None
+        for layer in range(5):
+            if not has >> layer & 1: continue
+            size = struct.unpack_from('<I', h, p)[0]
+            if layer < 2:
+                x1, y1, x2, y2, flag, _u, n = struct.unpack_from('<4HBBH', h, p + 4); q = p + 16
+                here = (x1, y1, x2, y2)
+                if layer == 0: box = here
+            elif layer > 2:
+                flag, _u, n = struct.unpack_from('<BBH', h, p + 4); q = p + 8; here = box
+            if layer in (0, 1, 4) and here:
+                cmd = np.frombuffer(h, np.uint8, 2 * n, q).reshape(n, 2).astype(int); q += 2 * n
+                W, H = (here[2] - here[0] + 3) // 4, (here[3] - here[1] + 3) // 4
+                rgb = layer == 0; count = int(cmd[:, 1].sum())
+                cells = np.zeros((W * H, 4, 4) + ((4,) if rgb else ()), np.uint8)
+                old = prev.get(layer)
+                if flag & 0x80 and old and old[1] == here: cells = old[0].copy()      # the rest stays as it was
+                if count:
+                    ends = np.cumsum(cmd.sum(1)); starts = ends - cmd[:, 1]
+                    at = np.concatenate([np.arange(a, b) for a, b in zip(starts, ends)])
+                    ok = at < W * H
+                    cells[at[ok]] = _sld_blocks(h[q:q + 8 * count], count, rgb)[ok]
+                prev[layer] = (cells, here)
+                if num in want:
+                    got[layer] = (cells.reshape((H, W, 4, 4) + cells.shape[3:]).swapaxes(1, 2)
+                                  .reshape((H * 4, W * 4) + cells.shape[3:]), hx - here[0], hy - here[1])
+            p += (size + 3) & ~3
+        if num in want: out[num] = got
+    return out
+
+def read_game_tables(path):
+    """What the game's numbers mean, from its data file: ([(terrain name, texture)], {object: (class, sprite, frames)})."""
+    with open(path, 'rb') as f: raw = zlib.decompressobj(-15).decompress(f.read(), 12_000_000)     # the part before the civs
+    mark = b'`\n'
+    def text(p):
+        if raw[p:p + 2] != mark: return None
+        n = struct.unpack_from('<H', raw, p + 2)[0]
+        return (raw[p + 4:p + 4 + n].decode('latin1'), p + 4 + n) if n < 200 else None
+    gfx = {}
+    for h in re.finditer(rb'`\n[\x00-\x7f]\x00', raw):
+        a = text(h.start()); b = a and text(a[1]); c = b and text(b[1])
+        if not c or c[1] + 48 > len(raw) or not re.fullmatch(r'[\w\-]+', b[0]): continue
+        gfx.setdefault(struct.unpack_from('<h', raw, c[1] + 44)[0], (b[0], struct.unpack_from('<H', raw, c[1] + 27)[0]))
+    terrains, end = [], 0
+    g0 = raw.find(b'`\n\x05\x00Grass`\n\x05\x00g_grs')
+    if g0 < 0: raise ValueError('no terrains')
+    for h in re.finditer(rb'`\n[\x00-\x40]\x00', raw[g0:g0 + 400000]):
+        a = text(g0 + h.start()); b = a and text(a[1])
+        if b and re.fullmatch(r'[go]_\w+|\d*', b[0]) and (a[0] or b[0]):
+            terrains.append((a[0].strip(), b[0])); end = b[1]
+            if len(terrains) == 200: break
+    if len(terrains) < 60 or 'Forest' not in terrains[10][0]: raise ValueError('terrains out of order')
+    # the objects: kind, number, two texts, class, then the sprites it stands and falls with. A chance match is
+    # out of order, so the longest run of rising numbers is the real list.
+    found = []
+    pat = re.compile(rb'(?=[\x0a\x14\x19\x1e\x28\x3c\x46\x50\x5a].[\x00-\x0f]..[\x00-\x0f]\x00..[\x00-\x0f]\x00[\x00-\x4f]\x00)', re.S)
+    for h in pat.finditer(raw, end):
+        oid, t1, t2, cls, g, g2, d, d2, mode = struct.unpack_from('<HIIhhhhhB', raw, h.start() + 1)
+        if 0 < t1 < 1000 or 0 < t2 < 1000 or mode > 1 or d2 < -1: continue
+        if any(v != -1 and v not in gfx for v in (g, g2, d)): continue
+        found.append((oid, cls, g))
+    import bisect
+    tails, last, before = [], [], [None] * len(found)
+    for i, (oid, _c, _g) in enumerate(found):
+        k = bisect.bisect_left(tails, oid)
+        if k == len(tails): tails.append(oid); last.append(i)
+        else: tails[k] = oid; last[k] = i
+        before[i] = last[k - 1] if k else None
+    objects, i = {}, last[-1] if last else None
+    while i is not None:
+        oid, cls, g = found[i]; objects[oid] = (cls,) + gfx.get(g, ('', 0)); i = before[i]
+    if objects.get(66, (0,))[0] != 32 or objects.get(594, (0,))[0] != 58: raise ValueError('objects out of order')
+    return terrains, objects
+
+class GameArt:
+    """The game's artwork, read as it is needed and kept while Wingman runs."""
+    def __init__(self, inst):
+        self.base = os.path.join(inst, 'resources', '_common')
+        self.terrains, self.objects = read_game_tables(os.path.join(self.base, 'dat', 'empires2_x2_p1.dat'))
+        self.sheets, self.small, self.tex, self.lock = {}, {}, {}, threading.RLock()
+
+    def terrain(self, t):
+        return self.terrains[t] if 0 <= t < len(self.terrains) and self.terrains[t][1] else ('', 'g_grs')
+
+    def kind(self, oid):
+        """What an object is to a player: gold, herd, tree... or None for what is not drawn."""
+        cls, spr, _n = self.objects.get(oid, (-1, '', 0))
+        if not spr or spr == 'None' or spr.startswith(('s_aura', 's_flag')): return None
+        k = ART_CLASS.get(cls)
+        if k == 'beast': return 'boar' if spr.startswith('a_hunt') else None          # wolves and the like are not food
+        if k == 'deer' and re.search('chicken|hare|pheasant|peacock', spr): return 'decor'
+        return k
+
+    def name(self, oid):
+        """'a_hunt_zebra_idleA_x1' -> 'Zebra'."""
+        spr = self.objects.get(oid, (0, '', 0))[1]
+        m_ = re.match(r'a_(?:hunt|herd|hors|fish)_([a-z]+)', spr)
+        return m_.group(1).capitalize() if m_ else ''
+
+    def texture(self, name, size, shade=False):
+        """One ground texture, size by size, as packed pixels. shade: it lies under trees."""
+        import numpy as np
+        from PIL import Image
+        with self.lock:
+            if (name, size, shade) not in self.tex:
+                p = None
+                for d in ('2x', ''):
+                    q = os.path.join(self.base, 'terrain', 'textures', d, name + '.dds')
+                    if os.path.isfile(q): p = q; break
+                im = Image.open(p).convert('RGB').resize((size, size), Image.BOX)
+                a = np.asarray(im).astype(np.float32)
+                if shade: a = a * np.array([0.52, 0.62, 0.50], np.float32)
+                a = a.astype(np.uint32)
+                self.tex[(name, size, shade)] = (a[:, :, 0] | a[:, :, 1] << 8 | a[:, :, 2] << 16).astype(np.uint32)
+            return self.tex[(name, size, shade)]
+
+    def sheet(self, spr, want):
+        """Frames of a sprite, read from its file once."""
+        from PIL import Image
+        with self.lock:
+            have = self.sheets.setdefault(spr, {})
+            need = {w for w in want if w not in have}
+            if need:
+                p = os.path.join(self.base, 'drs', 'graphics', spr + '.sld')
+                try: got = read_sld(p, need)
+                except Exception as e:
+                    if not have.get('bad'): log('sprite %s: %r' % (spr, e))
+                    have['bad'] = True; got = {}
+                with_n = list(got)
+                for w in need:
+                    fr = got.get(w) or (got.get(with_n[w % len(with_n)]) if with_n else None)
+                    have[w] = None if not fr or 0 not in fr else (
+                        (Image.fromarray(fr[0][0]),) + fr[0][1:],
+                        (Image.fromarray(fr[1][0]),) + fr[1][1:] if 1 in fr else None,
+                        (Image.fromarray(fr[4][0]),) + fr[4][1:] if 4 in fr else None)
+            return have
+
+    def sprite(self, spr, frame, k, flip=False, colour=None):
+        """One frame at k times its size: (picture, left, up, shadow, left, up), or None."""
+        from PIL import Image, ImageChops
+        key = (spr, frame, round(k, 3), flip, colour)
+        with self.lock:
+            if key in self.small: return self.small[key]
+            fr = self.sheet(spr, {frame}).get(frame)
+            out = None
+            if fr:
+                def fit(part):
+                    im, l, u = part
+                    w, h = max(1, int(round(im.width * k))), max(1, int(round(im.height * k)))
+                    if im.mode == 'RGBA':                       # a clear edge must not bleed black into it
+                        im = im.convert('RGBa').resize((w, h), Image.BOX if k < 1 else Image.BILINEAR).convert('RGBA')
+                    else: im = im.resize((w, h), Image.BOX if k < 1 else Image.BILINEAR)
+                    if flip: im = im.transpose(Image.FLIP_LEFT_RIGHT); l = part[0].width - l
+                    return im, l * k, u * k
+                main = fr[0]
+                if colour and fr[2] and fr[2][0].size == main[0].size:
+                    im = main[0]; tint = Image.new('RGB', im.size, colour)
+                    lit = ImageChops.multiply(tint, Image.eval(im.convert('L').convert('RGB'), lambda v: min(255, 70 + v)))
+                    lit.putalpha(im.getchannel('A'))
+                    mask = ImageChops.multiply(Image.eval(fr[2][0], lambda v: 200 if v else 0), im.getchannel('A'))
+                    im = im.copy(); im.paste(lit, (0, 0), mask); main = (im,) + main[1:]
+                out = fit(main) + (fit(fr[1]) if fr[1] else (None, 0, 0))
+            if len(self.small) > 6000: self.small.clear()
+            self.small[key] = out
+            return out
+
+GAME_ART = {}
+
+def game_art():
+    """The artwork of your AoE2, or None when it can't be read (then maps are drawn flat)."""
+    if 'art' not in GAME_ART:
+        art = None
+        try:
+            if INST[0] and ensure_numpy(): art = GameArt(INST[0])
+        except Exception as e: log('no game artwork, maps are drawn flat: %r' % (e,))
+        GAME_ART['art'] = art
+    return GAME_ART['art']
+
+class MapScene:
+    """One map laid out to be painted at any size: the whole of it, or the bit you are looking at.
+    Spots are in the game's own pixels: a tile is 96 wide and 48 tall."""
+    def __init__(self, art, m, colours=None):
+        import numpy as np, random
+        self.art, self.m = art, m
+        G = self.G = m['G']
+        T = np.array(m['tid'], np.int32).reshape(G, G)
+        names = [art.terrain(int(t)) for t in range(max(256, int(T.max()) + 1))]
+        looks = [(n[1], is_forest_name(n[0])) for n in names]
+        self.texs = sorted({looks[int(t)] for t in np.unique(T)})
+        look = np.array([self.texs.index(n) if n in self.texs else 0 for n in looks], np.uint8)
+        self.T = look[T]
+        wet = np.array([bool(re.search('Water|Shallow|Swamp', n[0])) and 'Forest' not in n[0] for n in names])
+        self.wet = wet[T]
+        E = np.array(m.get('elev') or [0] * (G * G), np.float32).reshape(G, G)
+        E[(E > 30)] = 0
+        # how high each corner of the tiles is
+        pad = np.pad(E, 1, mode='edge')
+        self.H = (pad[:-1, :-1] + pad[1:, :-1] + pad[:-1, 1:] + pad[1:, 1:]) / 4.0
+        self.top = float(self.H.max())
+        self.W_, self.H_ = G * 96, G * 48 + int(self.top * ART_STEP) + 190      # 190: room for trees along the top edge
+        self.y0 = int(self.top * ART_STEP) + 170
+        cols = [tuple(int(c[i:i + 2], 16) for i in (1, 3, 5)) for c in
+                (colours or ['#0000ff', '#fe0000', '#00ff00', '#ffff01', '#00ffe1', '#ff00ff', '#434343', '#ff8201'])]
+        rng = random.Random(7)
+        things = []
+        for o in m['things']:                                  # (object, x, y, frame, player colour or None)
+            oid, x, y, frame, who = o
+            cls, spr, _n = art.objects.get(oid, (-1, '', 0))
+            if oid in EXACT_TC_IDS: spr, frame = 'b_dark_town_center_age1_x1', 0      # it comes in parts: the whole of it
+            if '_' not in spr: continue                        # no picture of its own
+            if 'town_center' in spr and oid not in EXACT_TC_IDS: continue
+            spr = spr.replace('_palisade_flag', '_palisade')
+            sx, sy = self.spot(x, y)
+            flip = False
+            if spr.startswith('a_'):                           # an animal: one pose, facing either way
+                flip, frame = bool(frame & 1), 0
+            things.append((sy, sx, spr, frame, flip, cols[who % 8] if who is not None else None,
+                           cls in (5, 33), cls == 15))
+        things.sort(key=lambda t: t[0])
+        self.things = things
+        self.ys = [t[0] for t in things]
+        need = collections.defaultdict(set)                    # every frame it takes, so each file is read once
+        for t in things: need[t[2]].add(t[3])
+        for spr, frames in need.items(): art.sheet(spr, frames)
+
+    def high(self, x, y):
+        """How high the ground is at a spot, in tiles."""
+        G = self.G
+        x, y = min(max(x, 0), G - 1e-3), min(max(y, 0), G - 1e-3)
+        i, j = int(x), int(y); a, b = x - i, y - j; H = self.H
+        return float((H[j, i] * (1 - a) + H[j, i + 1] * a) * (1 - b) + (H[j + 1, i] * (1 - a) + H[j + 1, i + 1] * a) * b)
+
+    def spot(self, x, y):
+        """A tile spot to where it is in the picture, in the game's pixels."""
+        return (x + y) * 48.0, (y - x) * 24.0 + self.G * 24.0 + self.y0 - self.high(x, y) * ART_STEP
+
+    def ground(self, u0, u1, v0, v1, s):
+        """The ground from above, tiles u0..u1 by v0..v1 at s pixels a tile, as packed pixels."""
+        import numpy as np
+        from PIL import Image
+        G = self.G
+        w, h = int(round((u1 - u0) * s)), int(round((v1 - v0) * s))
+        w, h = max(1, w), max(1, h)
+        U = u0 + (np.arange(w, dtype=np.float32) + 0.5) / s; V = v0 + (np.arange(h, dtype=np.float32) + 0.5) / s
+        st = 1 if s < 16 else 2 if s < 30 else 3               # the ragged edges need less detail than the ground does
+        Uc = np.arange(-(-w // st), dtype=np.float32) * (st / s) + u0; Vc = np.arange(-(-h // st), dtype=np.float32) * (st / s) + v0
+        def wave(*parts):                                      # sin(aU + bV + c) for each part, added up
+            L = np.concatenate([p for a, b, c, f in parts for p in (f * np.cos(b * Vc + c)[:, None], f * np.sin(b * Vc + c)[:, None])], 1)
+            R = np.concatenate([p for a, b, c, f in parts for p in (np.sin(a * Uc)[None, :], np.cos(a * Uc)[None, :])], 0)
+            got = L.astype(np.float32) @ R.astype(np.float32)
+            return got if st == 1 else np.repeat(np.repeat(got, st, 0)[:h], st, 1)[:, :w]
+        ju = wave((2.9, 1.7, 0.3, 0.20), (-5.3, 4.1, 1.1, 0.13), (11.3, 8.9, 2.0, 0.07))       # ragged edges, not squares
+        jv = wave((1.9, -3.1, 2.3, 0.20), (4.7, 5.9, 0.7, 0.13), (-9.1, 12.7, 1.4, 0.07))
+        ui = np.clip((U[None, :] + ju).astype(np.int32), 0, G - 1); vi = np.clip((V[:, None] + jv).astype(np.int32), 0, G - 1)
+        at = vi * G + ui
+        size = 128
+        while size < s * ART_TEX * 0.8 and size < 1024: size *= 2
+        stack = np.concatenate([self.art.texture(n, size, dark).ravel() for n, dark in self.texs])
+        tu = (U * size / ART_TEX).astype(np.int64) % size; tv = (V * size / ART_TEX).astype(np.int64) % size
+        px = stack[self.T.ravel()[at].astype(np.int64) * size * size + tv[:, None] * size + tu[None, :]]
+        rgb = np.stack([px & 255, px >> 8 & 255, px >> 16 & 255], 2).astype(np.float32)
+        def over(a, how=Image.BICUBIC):                        # a value per tile, spread smoothly over this bit of ground
+            n_ = a.shape[0] / float(G)
+            return np.asarray(Image.fromarray(a.astype(np.float32)).resize((w, h), how,
+                              box=(u0 * n_, v0 * n_, u1 * n_, v1 * n_)), np.float32)
+        if self.top > 0:                                       # lit from the left, and lighter the higher it is
+            H = self.H
+            dx = (H[:-1, 1:] - H[:-1, :-1] + H[1:, 1:] - H[1:, :-1]) / 2; dy = (H[1:, :-1] - H[:-1, :-1] + H[1:, 1:] - H[:-1, 1:]) / 2
+            mid = (H[:-1, :-1] + H[1:, :-1] + H[:-1, 1:] + H[1:, 1:]) / 4
+            lit = 1.0 + np.clip(0.26 * (dx + dy) - 0.16 * (dx - dy), -0.38, 0.16) + 0.012 * np.clip(mid, 0, 8)
+            lit = np.where(self.wet, 1.0, lit)                 # water lies flat
+            rgb *= over(lit, Image.BILINEAR)[:, :, None]
+        if self.wet.any() and not self.wet.all():              # a pale line of surf along every shore
+            W = np.pad(self.wet.astype(np.float32), 1, mode='edge')
+            W = sum(W[1 + a:G + 1 + a, 1 + b:G + 1 + b] for a in (-1, 0, 1) for b in (-1, 0, 1)) / 9.0
+            f = over(W); sea = self.wet.ravel()[at]
+            surf = np.clip(1 - np.abs(f - 0.50) / 0.20, 0, 1) * sea * (0.50 + wave((7.1, 6.3, 0, 0.2)))
+            rgb += (np.array([226, 240, 240], np.float32) - rgb) * surf[:, :, None]
+            rgb *= (1 - 0.22 * np.clip(1 - np.abs(f - 0.36) / 0.2, 0, 1) * ~sea)[:, :, None]       # wet sand
+        rgb = np.clip(rgb, 0, 255).astype(np.uint32)
+        return (rgb[:, :, 0] | rgb[:, :, 1] << 8 | rgb[:, :, 2] << 16).astype(np.uint32)
+
+    def paint(self, box, k, give_up=lambda: False):
+        """The bit of the picture in box (the game's pixels) at k times its size, as a Pillow image."""
+        import numpy as np, bisect
+        from PIL import Image
+        G = self.G
+        x0, y0, x1, y1 = box
+        w, h = int(round((x1 - x0) * k)), int(round((y1 - y0) * k))
+        # where on the map each pixel is: worked out on a coarse grid, then spread over the pixels between
+        st = 4
+        cw, ch = w // st + 2, h // st + 2
+        X = x0 + (np.arange(cw, dtype=np.float32) * st) / k; Y = y0 + (np.arange(ch, dtype=np.float32) * st) / k
+        A = np.broadcast_to((X / 48.0)[None, :], (ch, cw)); B0 = np.broadcast_to(((Y - self.y0) / 24.0 - G)[:, None], (ch, cw))
+        hh = np.zeros((ch, cw), np.float32)
+        if self.top > 0:
+            H = self.H
+            for i in range(14):                                # the ground is lifted by its height: home in on the spot
+                B = B0 + hh * (ART_STEP / 24.0)
+                u = np.clip((A - B) / 2, 0, G - 1e-3); v = np.clip((A + B) / 2, 0, G - 1e-3)
+                a, b = u.astype(np.int32), v.astype(np.int32); fu, fv = u - a, v - b
+                new = (H[b, a] * (1 - fu) + H[b, a + 1] * fu) * (1 - fv) + (H[b + 1, a] * (1 - fu) + H[b + 1, a + 1] * fu) * fv
+                hh = hh * 0.4 + new * 0.6
+        B = B0 + hh * (ART_STEP / 24.0)
+        u, v = (A - B) / 2, (A + B) / 2
+        full = lambda a: np.asarray(Image.fromarray(a.astype(np.float32)).resize((w, h), Image.BILINEAR,
+                                    box=(0.5, 0.5, 0.5 + w / float(st), 0.5 + h / float(st))), np.float32)
+        u0, u1 = max(0, int(u.min())), min(G, int(u.max()) + 1); v0, v1 = max(0, int(v.min())), min(G, int(v.max()) + 1)
+        if u0 >= u1 or v0 >= v1: return Image.new('RGB', (w, h), EX_BG)
+        s = max(6.0, 52.0 * k)
+        land = self.ground(u0, u1, v0, v1, s)
+        if give_up(): return None
+        u, v = full(u), full(v)
+        inside = (u >= 0) & (u < G) & (v >= 0) & (v < G)
+        iu = np.clip(((u - u0) * s).astype(np.int32), 0, land.shape[1] - 1); iv = np.clip(((v - v0) * s).astype(np.int32), 0, land.shape[0] - 1)
+        px = land.ravel()[iv * land.shape[1] + iu]
+        px = np.where(inside, px, EX_BG[0] | EX_BG[1] << 8 | EX_BG[2] << 16).astype(np.uint32) | 0xff000000
+        img = Image.frombuffer('RGBA', (w, h), px.tobytes(), 'raw', 'RGBA', 0, 1).convert('RGB')
+        # everything standing on it, back to front: first what lies on the ground, then the things themselves
+        lo = bisect.bisect_left(self.ys, y0 - 120); hi = bisect.bisect_right(self.ys, y1 + 260)
+        todo = []
+        for sy, sx, spr, frame, flip, col, fish, tree in self.things[lo:hi]:
+            if not x0 - 260 < sx < x1 + 260: continue
+            if fish: continue
+            if k < 0.2 and spr.startswith('n_plant'): continue
+            g_ = self.art.sprite(spr, frame, k, flip, col)
+            if g_: todo.append((g_, (sx - x0) * k, (sy - y0) * k))
+        for i, (g_, x, y) in enumerate(todo):
+            if g_[3] is not None: img.paste((8, 10, 4), (int(round(x - g_[4])), int(round(y - g_[5]))), g_[3])
+            if i % 500 == 0 and give_up(): return None
+        for i, (g_, x, y) in enumerate(todo):
+            img.paste(g_[0], (int(round(x - g_[1])), int(round(y - g_[2]))), g_[0])
+            if i % 500 == 0 and give_up(): return None
+        return img
+
+class Painted:
+    """A map you can look around. base: the whole of it. With a scene, any part can be painted afresh, close up."""
+    def __init__(self, base, k, size, scene=None):
+        self.base, self.k, self.size, self.scene, self.info = base, k, size, scene, {}
+
+    def look(self, box, sc, size):
+        """What is in box, sc times its size, out of the whole picture."""
+        from PIL import Image
+        out = Image.new('RGB', size, EX_BG)
+        W, H = self.size
+        x0, y0, x1, y1 = max(0, box[0]), max(0, box[1]), min(W, box[2]), min(H, box[3])
+        if x1 <= x0 or y1 <= y0: return out
+        w, h = max(1, int(round((x1 - x0) * sc))), max(1, int(round((y1 - y0) * sc)))
+        fx, fy = self.base.width / float(W), self.base.height / float(H)
+        part = self.base.resize((w, h), Image.BILINEAR, box=(x0 * fx, y0 * fy, min(self.base.width, x1 * fx), min(self.base.height, y1 * fy)))
+        out.paste(part, (int(round((x0 - box[0]) * sc)), int(round((y0 - box[1]) * sc))))
+        return out
+
+def paint_map(m, colours=None):
+    """A map painted with the game's own artwork, or None when there is none."""
+    art = game_art()
+    if not art: return None
+    if 'things' not in m: sketch_things(m, art)
+    scene = MapScene(art, m, colours)
+    k = min(1.0, 2700.0 / scene.W_)
+    out = Painted(scene.paint((0, 0, scene.W_, scene.H_), k), k, (scene.W_, scene.H_), scene)
+    ex_info(out.info, m, scene.spot, (EX_AREA * 67.9, EX_AREA * 33.9), out.size)
+    return out
+
+def sketch_things(m, art):
+    """Dress a sketch from the map script the way the game would: its terrains, its hills, a tree on every forest tile."""
+    import random
+    G, rng = m['G'], random.Random(5)
+    by_name = [(('DEEP',), 22), (('SHALLOW',), 4), (('WATER', 'OCEAN', 'RIVER', 'LAKE'), 1), (('FOREST', 'JUNGLE', 'BAMBOO'), 10),
+               (('SNOW',), 32), (('ICE',), 35), (('BEACH',), 2), (('DESERT', 'SAND'), 14), (('DIRT', 'ROAD'), 6)]
+    ids = {}
+    for k in set(m['terr']):
+        if isinstance(k, (int, float)) and 0 <= k < len(art.terrains) and art.terrains[int(k)][1]: ids[k] = int(k)
+        else: ids[k] = next((v for ws, v in by_name if any(w in str(m['names'].get(k, k)).upper() for w in ws)), 0)
+    m['tid'] = [ids[k] for k in m['terr']]
+    m['elev'] = [min(4, v) for v in ex_lift(m)]
+    tree = {}
+    for t in set(m['tid']):
+        n = art.terrain(t)[0].upper()
+        if is_forest_name(n): tree[t] = next((o for w, o in ART_FOREST if w in n), 411)
+    frames = lambda oid: rng.randrange(9 if oid not in (285, 59, 66, 102) else 4)
+    things = [(tree[t], c % G + rng.uniform(0.3, 0.7), c // G + rng.uniform(0.3, 0.7), frames(tree[t]), None)
+              for c, t in enumerate(m['tid']) if t in tree]
+    objs = []
+    for o in m['objs']:
+        kind, x, y, who = o[:4]
+        oid = 109 if kind == 'tc' else ART_KIND_ID.get(kind)
+        if oid is None: objs.append(o); continue
+        mid = 0.0 if kind == 'tc' else 0.5
+        things.append((oid, x + mid, y + mid, frames(oid), who if kind == 'tc' else None))
+        objs.append(o if kind == 'tc' else (kind, x, y, who, oid))
+    m['things'], m['objs'] = things, objs
 
 # ---------------------------------------------------------------- exact example: a real map from one of your past games
 # The game's own map maker cannot be copied, so for an exact map Wingman borrows one the game really made:
 # the start of one of your own finished games on the same map, read out of its recording (the same file the
 # game's replay viewer opens). Every tile, hill, tree line, gold and stone is exactly as the game laid it out.
-# Never the game you are loading: that recording is skipped, and so is any past game with the same seed
-# (a lobby with a fixed seed would otherwise show you this very map).
+# Never the game you are loading: that recording is skipped, and so is any past game whose ground is the same as
+# this one's (a lobby with a fixed seed would otherwise show you this very map).
 EXACT_LOBBY = {}                 # recording path -> (modified, lobby settings): read once
 EXACT_TC_IDS = {109, 71, 141, 142}   # the Town Centre (its other parts, 618-620, are left out)
 
@@ -2021,11 +2649,14 @@ def _rec_header(path):
         from mgz.fast.header import parse
         with open(path, 'rb') as h: return parse(h)
 
-def game_seed(path):
-    """The map seed of a recording, or None when it cannot be read."""
-    try: return _rec_header(path)['lobby']['seed']
+def ground_mark(path):
+    """A number for the ground of a recording's map, only ever used to tell whether two games were on the very same
+    map. None when it can't be read."""
+    try:
+        d = raw_map(path)
+        return zlib.crc32(bytes(t[0] for t in d['map']['tiles'])) if d else None
     except Exception as e:
-        log('seed read failed: %r' % (e,)); return None
+        log('could not tell this map from the past ones: %r' % (e,)); return None
 
 def past_games_on(resolved, size, skip):
     """Your finished games on this map (one map id, or a set of ids that share its name), newest first,
@@ -2086,22 +2717,53 @@ def raw_map(path):
         who, oid, inst, x, y = struct.unpack_from('<xbH14xIxff', h, hit.start())
         if not (0 < x < G and 0 < y < G) or inst in seen: continue
         seen.add(inst)
-        players.setdefault(who, []).append(dict(object_id=oid, position=dict(x=x, y=y)))
+        players.setdefault(who, []).append(dict(object_id=oid, position=dict(x=x, y=y), frame=h[hit.start() + 22]))
     if not players.get(0): return None
     return dict(map=dict(dimension=G, tiles=tiles), lobby={},
                 players=[dict(number=k, objects=v) for k, v in sorted(players.items())])
 
-def exact_map(path, need_seed=False, me_profile=None):
+def exact_map(path, me_profile=None):
     """A past game's map exactly as the game made it: terrain, height, resources and start spots.
-    need_seed: only when its seed can be read too (the loading screen checks that against this game's).
     me_profile: your profile id, to mark which start was yours."""
-    from mgz.reference import get_dataset
-    from mgz.util import Version
-    d = None if need_seed else raw_map(path)
+    art = game_art()
+    d = raw_map(path)
     if d is None: d = _rec_header(path)
     G = int(d['map']['dimension'])
-    tiles = d['map']['tiles']
+    tiles = d['map']['tiles'][:G * G]
     if not G or len(tiles) < G * G: return None
+    colour_of, me = {}, None
+    try:
+        for pl in (read_lobby(path) or {}).get('players', []):
+            if 1 <= pl.get('number', 0) <= 8:
+                if 0 <= pl.get('colour', -1) <= 7: colour_of[pl['number']] = pl['colour']
+                if me_profile and pl.get('human') and pl.get('profile') == me_profile: me = pl['number']
+    except Exception as e:
+        log('past game players: %r' % (e,))
+    out = dict(G=G, me=me, mark=zlib.crc32(bytes(tl[0] & 255 for tl in tiles)), objs=[])
+    if art:                                                     # everything as the game itself has it
+        out['tid'], out['elev'] = [tl[0] for tl in tiles], [tl[1] for tl in tiles]
+        out['rgb'] = [_ex_colour(art.terrain(tl[0])[0].upper()) for tl in tiles]
+        things, objs = [], out['objs']
+        for pl in d['players']:
+            num_ = pl.get('number', 0); who = colour_of.get(num_, max(0, num_ - 1)) if num_ > 0 else None
+            tc_done = False
+            for o in pl.get('objects', []):
+                oid = o.get('object_id'); pos = o.get('position') or {}
+                x, y = pos.get('x', -1), pos.get('y', -1)
+                if not (0 <= x < G and 0 <= y < G): continue
+                kind = art.kind(oid)
+                if num_ > 0:
+                    if oid in EXACT_TC_IDS:
+                        if not tc_done: objs.append(('tc', int(x), int(y), who, num_))
+                        tc_done = True
+                    elif kind == 'herd': objs.append(('herd', int(x), int(y), None, oid))      # the sheep you start with
+                elif kind is None: continue
+                elif kind in EX_GROUP: objs.append((kind, int(x), int(y), None, oid))
+                things.append((oid, x, y, o.get('frame', 0), who))
+        out['things'] = things
+        return out
+    from mgz.reference import get_dataset
+    from mgz.util import Version
     _id, ds = get_dataset(d.get('version', Version.DE), d.get('mod'))
     tset, oset = ds.get('terrain', {}), ds.get('objects', {})
     hexc = lambda h: (int(h[1:3], 16), int(h[3:5], 16), int(h[5:7], 16))
@@ -2122,15 +2784,7 @@ def exact_map(path, need_seed=False, me_profile=None):
     for c, tl in enumerate(tiles[:G * G]):
         nm = str((tset.get(str(tl[0])) or {}).get('name', '')).upper().replace(' ', '_')
         if any(w in nm for w in EX_TERRAIN[0][0]): forest.add(c)
-    objs = []
-    colour_of, me = {}, None
-    try:
-        for pl in (read_lobby(path) or {}).get('players', []):
-            if 1 <= pl.get('number', 0) <= 8:
-                if 0 <= pl.get('colour', -1) <= 7: colour_of[pl['number']] = pl['colour']
-                if me_profile and pl.get('human') and pl.get('profile') == me_profile: me = pl['number']
-    except Exception as e:
-        log('past game players: %r' % (e,))
+    objs = out['objs']
     for pl in d['players']:
         num_ = pl.get('number', 0)
         tc_done = False
@@ -2142,7 +2796,7 @@ def exact_map(path, need_seed=False, me_profile=None):
                 if oid in EXACT_TC_IDS and not tc_done:
                     tc_done = True; objs.append(('tc', x, y, colour_of.get(num_, max(0, num_ - 1)), num_))
                 elif oid in HERD_IDS:                           # the sheep you start with are already yours
-                    objs.append(('herd', x, y, None))
+                    objs.append(('herd', x, y, None, oid))
                 continue
             nm = oset.get(str(oid)) or ''
             nm = str(nm.get('name', '') if isinstance(nm, dict) else nm).upper()
@@ -2150,8 +2804,9 @@ def exact_map(path, need_seed=False, me_profile=None):
             kind = 'herd' if oid in HERD_IDS else next((k for k, ws in EX_KINDS if any(w in nm for w in ws)), None)
             if kind is None or kind == 'tc': continue
             if kind == 'tree' and (y * G + x) in forest: continue    # trees in a forest are the forest
-            objs.append((kind, x, y, None))
-    return dict(G=G, rgb=rgb, objs=objs, seed=(d.get('lobby') or {}).get('seed'), me=me)
+            objs.append((kind, x, y, None, oid))
+    out['rgb'] = rgb
+    return out
 
 # ---------------------------------------------------------------- text
 def clean(t):
@@ -7166,6 +7821,7 @@ class PoolWatcher(threading.Thread):
         self.names, self.match, self.show, self.hide, self.busy, self.on = names, match, show, hide, busy, on
         self.up, self.shown, self.misses, self.last, self.same = False, None, 0, None, 0
         self.pause = False
+        self.aside = lambda on: None                        # moves Wingman's own windows out of the way of a look
 
     def drop(self):
         self.last, self.same, self.misses = None, 0, 0
@@ -7240,7 +7896,10 @@ class PoolWatcher(threading.Thread):
                 if not fg: self.step('away', None); continue
                 rect = client_rect(fg)
                 if rect[2] < 400 or rect[3] < 300: continue
-                self.step(self.look(read, grab, rect), tuple(rect) + (u.GetSystemMetrics(0),))
+                self.aside(True)
+                try: got = self.look(read, grab, rect)
+                finally: self.aside(False)
+                self.step(got, tuple(rect) + (u.GetSystemMetrics(0),))
             except Exception as e:
                 log('map pool watch: %r' % (e,)); time.sleep(3)
 
@@ -9911,7 +10570,7 @@ def main():
     def first_scan():
         try:
             ensure_pillow()
-            if load_settings().get('example_map_loading', True): ensure_mgz()   # ready before the first loading screen
+            if load_settings().get('example_map_loading', True) and not game_art(): ensure_mgz()   # ready before the first loading screen
             repair_results()
             backfill(maps, strings, me)
             fill_results(me)
@@ -9944,17 +10603,17 @@ def main():
     def example_source(mname, script, size, nplayers, ids, cur=None, loading=True):
         """Hands out examples of one map, one after another, as (picture, caption). Called off the main thread.
         Exact when it can be: the real map from one of your own past games on it, read from the recording.
-        On the loading screen that is never the game that is loading, nor any past game with its seed (and if
-        its seed can't be read, only sketches). In the queue there is no game yet. With no past game on the map,
+        On the loading screen that is never the game that is loading, nor any past game on the very same ground (and
+        if its ground can't be told apart, only sketches). In the queue there is no game yet. With no past game on the map,
         a sketch from the map script with a fresh random seed of its own."""
-        past = {'list': None, 'next': 0, 'seed': None}
+        past = {'list': None, 'next': 0, 'mark': None}
 
         def exact_next():
-            if not ids or not ensure_mgz(): return None
+            if not ids or not (game_art() or ensure_mgz()): return None
             if past['list'] is None:
                 if loading:
-                    past['seed'] = game_seed(cur) if cur else None
-                    if past['seed'] is None:      # this game's seed unread: can't rule a fixed seed out, so sketch
+                    past['mark'] = ground_mark(cur) if cur else None
+                    if past['mark'] is None:      # can't rule out that a past game was on this very map, so sketch
                         past['list'] = []; return None
                 import random
                 lst = past_games_on(ids, size, cur)
@@ -9971,8 +10630,8 @@ def main():
                     if 'me' not in past:
                         try: past['me'] = my_profile()
                         except Exception: past['me'] = None
-                    m = exact_map(p_, loading, past['me'])
-                    if not m or (loading and (m.get('seed') is None or m['seed'] == past['seed'])): continue
+                    m = exact_map(p_, past['me'])
+                    if not m or (loading and m['mark'] == past['mark']): continue
                     when = time.strftime('%d %b %Y', time.localtime(t_)).lstrip('0')
                     more = (' %d of your past games on it: New example shows another.' % len(lst)) if len(lst) > 1 else ''
                     return (render_example(m, game_colours()[0]),
@@ -10014,97 +10673,107 @@ def main():
 
     def ex_viewer(parent, wrap):
         """The pan and zoom map with its caption and key. Returns show((picture, caption))."""
-        from PIL import Image, ImageTk
-        view = {'img': None, 'z': 1.0, 'cx': 0.0, 'cy': 0.0, 'drag': None, 'busy': False, 'photo': None}
-        from PIL import ImageDraw
+        from PIL import ImageTk
+        view = {'img': None, 'z': 1.0, 'cx': 0.0, 'cy': 0.0, 'drag': None, 'busy': False, 'photo': None,
+                'off': set(), 'hits': [], 'card': None, 'fine': None, 'want': 0}
         cap = tk.Label(parent, text='Drawing the map...', fg=MUT, bg=INK, font=F_SMALL, anchor='w', justify='left',
                        wraplength=max(200, wrap))
         cap.pack(fill='x')
-        summ = tk.Label(parent, text='', fg=TXT, bg=INK, font=F_SMALL, anchor='w', justify='left',
-                        wraplength=max(200, wrap))
-        summ.pack(fill='x', pady=(4, 0))
         foot = tk.Frame(parent, bg=INK); foot.pack(side='bottom', fill='x', pady=(6, 0))
-        keys = []
-        for k_, label_ in EX_LEGEND:
-            try:
-                ic = ImageTk.PhotoImage(ex_legend_icon(k_)); keys.append(ic)
-                tk.Label(foot, image=ic, bg=INK, bd=0).pack(side='left', padx=(0, 3))
-            except Exception: pass
-            tk.Label(foot, text=label_, fg=MUT, bg=INK, font=F_TINY).pack(side='left', padx=(0, 8))
-        foot.keys = keys
         zl = tk.Label(foot, text='', fg=FAINT, bg=INK, font=F_TINY)
         zl.pack(side='right')
-        jump = tk.Frame(parent, bg=INK); jump.pack(side='bottom', fill='x', pady=(6, 0))
+        key = tk.Frame(foot, bg=INK); key.pack(side='left')
+        jump = tk.Frame(foot if wrap > 1300 else parent, bg=INK)        # beside the key when there is room: more map
+        if wrap > 1300: jump.pack(side='left', padx=(14, 0))
+        else: jump.pack(side='bottom', fill='x', pady=(6, 0))
         cv = tk.Canvas(parent, bg=INK, highlightthickness=0, bd=0, cursor='fleur')
         cv.pack(fill='both', expand=True, pady=(6, 0))
         item = cv.create_image(0, 0, anchor='nw')
+        tip = [cv.create_rectangle(0, 0, 0, 0, fill=PANEL, outline=GOLDC, state='hidden'),
+               cv.create_text(0, 0, anchor='nw', fill=TXT, font=F_BODY, state='hidden')]
+
+        def build_key():
+            """The key under the map. Click one to hide it, click again to bring it back."""
+            for w_ in key.winfo_children(): w_.destroy()
+            key.pics = []
+            for k_, label_ in EX_LEGEND:
+                off = k_ in view['off']
+                cell = tk.Frame(key, bg=INK, cursor='hand2'); cell.pack(side='left', padx=(0, 10))
+                bits = [cell]
+                try:
+                    ic = ImageTk.PhotoImage(ex_legend_icon(k_)); key.pics.append(ic)
+                    bits.append(tk.Label(cell, image=ic, bg=INK, bd=0, cursor='hand2')); bits[-1].pack(side='left', padx=(0, 3))
+                except Exception as e: log('map key: %r' % (e,))
+                bits.append(tk.Label(cell, text=label_, fg=FAINT if off else TXT, bg=INK, cursor='hand2',
+                                     font=F_SMALL + (('overstrike',) if off else ())))
+                bits[-1].pack(side='left')
+                def flip(_e, k_=k_):
+                    view['off'] ^= {k_}; build_key(); later()
+                for b_ in bits: b_.bind('<Button-1>', flip)
+            tk.Label(key, text='click one to hide it', fg=FAINT, bg=INK, font=F_TINY).pack(side='left')
 
         def fit():
             cw, ch = max(10, cv.winfo_width()), max(10, cv.winfo_height())
             iw, ih = view['img'].size
             return cw, ch, min(cw / float(iw), ch / float(ih))
 
+        def deepest(f0):
+            return max(8.0, 1.3 / f0) if view['img'].scene else 8.0      # up to a bit closer than the game itself
+
         def draw():
             view['busy'] = False
-            if view['img'] is None: return
+            img = view['img']
+            if img is None: return
             try:
                 cw, ch, f0 = fit()
-                iw, ih = view['img'].size
+                iw, ih = img.size
                 sc = f0 * view['z']
                 hw, hh = cw / 2.0 / sc, ch / 2.0 / sc
                 # keep the map on screen: you can look right to its edges but not lose it
                 view['cx'] = min(max(view['cx'], min(hw, iw / 2.0)), max(iw - hw, iw / 2.0))
                 view['cy'] = min(max(view['cy'], min(hh, ih / 2.0)), max(ih - hh, ih / 2.0))
                 box = (view['cx'] - hw, view['cy'] - hh, view['cx'] + hw, view['cy'] + hh)
-                rs = Image.NEAREST if sc >= 1.6 else Image.BILINEAR
-                try: out = view['img'].transform((cw, ch), Image.EXTENT, box, rs, fillcolor=EX_BG)
-                except TypeError: out = view['img'].transform((cw, ch), Image.EXTENT, box, rs)
-                marks(out, box, sc)
+                out = img.look(box, sc, (cw, ch))
+                # closer in than the whole picture is sharp: this bit is painted afresh once you stop moving
+                fine, sharp = view['fine'], img.scene is None or sc <= img.k * 1.02
+                if fine and not sharp and fine[0] is img and abs(fine[1] / sc - 1) < 1e-4:
+                    dx, dy = (fine[2][0] - box[0]) * sc, (fine[2][1] - box[1]) * sc
+                    out.paste(fine[3], (int(round(dx)), int(round(dy))))
+                    sharp = abs(dx) < 0.6 and abs(dy) < 0.6 and fine[3].size == (cw, ch)
+                if not sharp: sharpen(img, box, sc)
+                view['hits'] = ex_marks(out, img.info, box, sc, view['z'], cols(), view['off'], view['card'])
                 view['photo'] = ImageTk.PhotoImage(out)
                 cv.itemconfig(item, image=view['photo'])
-                if view['z'] > 1.01: zl.config(text='zoom %.1fx' % view['z'])
+                zl.config(text=('zoom %.1fx   ' % view['z'] if view['z'] > 1.01 else '') + 'drag to move, scroll to zoom, point at a label for more')
             except tk.TclError:
                 pass
             except Exception as e:
                 log('example map draw: %r' % (e,))
 
-        pcols = None
-        def marks(out, box, sc):
-            """Each start's area and label, then every lot of resources as a marker with its count,
-            drawn at a size you can read however far you zoom in or out."""
-            nonlocal pcols
-            info = view['img'].info
-            if pcols is None:
-                try: pcols = game_colours()[0]
-                except Exception: pcols = ['#0000ff', '#fe0000', '#00ff00', '#ffff01', '#00ffe1', '#ff00ff', '#434343', '#ff8201']
-            d = ImageDraw.Draw(out)
-            W_, H_ = out.size
-            scr = lambda X, Y: ((X - box[0]) * sc, (Y - box[1]) * sc)
-            z = view['z']
-            rx, ry = info.get('ring', (0, 0))
-            for X, Y, p, label in info.get('starts', []):
-                x, y = scr(X, Y)
-                col = pcols[p % len(pcols)] if isinstance(p, int) else '#ffffff'
-                d.ellipse([x - rx * sc, y - ry * sc, x + rx * sc, y + ry * sc], outline=col, width=2 if label == 'You' else 1)
-            r = 5 if z < 1.5 else 6 if z < 3 else 8
-            f = ex_font(11 if z < 3 else 13)
-            for kind, X, Y, n in info.get('lots', []):
-                x, y = scr(X, Y)
-                if not (-20 < x < W_ + 20 and -20 < y < H_ + 20): continue
-                if kind == 'fish' and z < 2:                      # the sea is full of them: a dot until you zoom in
-                    ex_icon(d, kind, x, y, 2); continue
-                ex_icon(d, kind, x, y, r)
-                if n > 1:
-                    try: d.text((x + r + 2, y - r - 3), str(n), fill=(255, 255, 255), font=f, stroke_width=2, stroke_fill=(0, 0, 0))
-                    except TypeError: d.text((x + r + 2, y - r - 3), str(n), fill=(255, 255, 255), font=f)
-            ft = ex_font(13)
-            for X, Y, p, label in info.get('starts', []):
-                x, y = scr(X, Y)
-                col = pcols[p % len(pcols)] if isinstance(p, int) else '#ffffff'
-                tw = int(d.textlength(label, font=ft)) if hasattr(d, 'textlength') else 8 * len(label)
-                d.rectangle([x - tw / 2 - 5, y - 26, x + tw / 2 + 5, y - 9], fill=col, outline=(255, 255, 255))
-                try: d.text((x - tw / 2, y - 26), label, fill=(255, 255, 255), font=ft, stroke_width=2, stroke_fill=(0, 0, 0))
-                except TypeError: d.text((x - tw / 2, y - 26), label, fill=(255, 255, 255), font=ft)
+        def sharpen(img, box, sc):
+            view['want'] += 1
+            mine_ = view['want']
+            stale = lambda: view['want'] != mine_
+            def work():
+                got = None
+                try: got = img.scene.paint(box, sc, stale)
+                except Exception as e: log('example map close up: %r' % (e,))
+                if got is None or stale(): return
+                def back():
+                    if not stale(): view['fine'] = (img, sc, box, got); later()
+                try: root.after(0, back)
+                except Exception: pass
+            def begin():
+                if not stale(): threading.Thread(target=work, daemon=True).start()
+            cv.after(70, begin)
+
+        seen = []
+        def cols():
+            if not seen:
+                try: seen.append(game_colours()[0])
+                except Exception:
+                    seen.append(['#0000ff', '#fe0000', '#00ff00', '#ffff01', '#00ffe1', '#ff00ff', '#434343', '#ff8201'])
+            return seen[0]
 
         def later():
             if not view['busy']:
@@ -10112,21 +10781,41 @@ def main():
                 try: cv.after(15, draw)
                 except tk.TclError: view['busy'] = False
 
+        def hush():
+            for t_ in tip: cv.itemconfig(t_, state='hidden')
+
+        def point(e):
+            """What is under the mouse, in words."""
+            lot = next((h_[4] for h_ in reversed(view['hits']) if h_[0] <= e.x <= h_[2] and h_[1] <= e.y <= h_[3]), None)
+            if lot is None: hush(); return
+            kind, _x, _y, n, oid, away = lot
+            nm = ex_called(kind, oid)
+            cv.itemconfig(tip[1], text='%s%s%s' % (nm, ' x %d' % n if n > 1 else '', '\n' + away if away else ''), state='normal')
+            cv.coords(tip[1], e.x + 18, e.y + 14)
+            b_ = cv.bbox(tip[1])
+            sx = min(0, cv.winfo_width() - b_[2] - 10); sy = min(0, cv.winfo_height() - b_[3] - 8)
+            cv.move(tip[1], sx, sy); b_ = cv.bbox(tip[1])
+            cv.coords(tip[0], b_[0] - 7, b_[1] - 5, b_[2] + 7, b_[3] + 5)
+            cv.itemconfig(tip[0], state='normal'); cv.tag_raise(tip[0]); cv.tag_raise(tip[1])
+
         def go_start(i):
-            """Zoom in on a start, so you can see what sat around it."""
+            """Fill the view with a start, so you can see what sat around it."""
             st_ = (view['img'].info.get('starts') or []) if view['img'] is not None else []
             if not st_: return
             X, Y = st_[i % len(st_)][:2]
-            view['z'] = 3.0; view['cx'], view['cy'] = X, Y
-            later()
+            cw, ch, f0 = fit(); rx, ry = view['img'].info['ring']
+            view['z'] = min(deepest(f0), max(1.5, min(cw / (2.0 * rx), ch / (2.0 * ry)) / f0))
+            view['cx'], view['cy'] = X, Y; view['card'] = i
+            hush(); later()
 
         def reset(_e=None):
             if view['img'] is None: return
             view['z'] = 1.0; view['cx'], view['cy'] = view['img'].size[0] / 2.0, view['img'].size[1] / 2.0
-            later()
+            view['card'] = None
+            hush(); later()
 
         def press(e):
-            view['drag'] = (e.x, e.y, view['cx'], view['cy'])
+            hush(); view['drag'] = (e.x, e.y, view['cx'], view['cy'])
         def motion(e):
             if not view['drag'] or view['img'] is None: return
             x0, y0, cx0, cy0 = view['drag']; sc = fit()[2] * view['z']
@@ -10138,10 +10827,11 @@ def main():
             cw, ch, f0 = fit()
             sc = f0 * view['z']
             bx_ = view['cx'] + (e.x - cw / 2.0) / sc; by_ = view['cy'] + (e.y - ch / 2.0) / sc
-            view['z'] = min(8.0, max(1.0, view['z'] * (1.25 if d > 0 else 0.8)))
+            view['z'] = min(deepest(f0), max(1.0, view['z'] * (1.25 if d > 0 else 0.8)))
             sc = f0 * view['z']
             view['cx'], view['cy'] = bx_ - (e.x - cw / 2.0) / sc, by_ - (e.y - ch / 2.0) / sc
-            later()
+            view['card'] = None
+            hush(); later()
         cv.bind('<ButtonPress-1>', press)
         cv.bind('<B1-Motion>', motion)
         cv.bind('<ButtonRelease-1>', lambda e: view.update(drag=None))
@@ -10149,20 +10839,24 @@ def main():
         cv.bind('<MouseWheel>', wheel)
         cv.bind('<Button-4>', lambda e: wheel(e, 1)); cv.bind('<Button-5>', lambda e: wheel(e, -1))
         cv.bind('<Enter>', lambda e: cv.focus_set())
+        cv.bind('<Motion>', point)
+        cv.bind('<Leave>', lambda e: hush())
         cv.bind('<Configure>', lambda e: later())
+        cv.bind('<Destroy>', lambda e: view.update(want=view['want'] + 1, img=None, fine=None))     # nothing left to paint for
 
         def show(got):
-            view['img'] = got[0]
-            info = got[0].info
+            view['img'], view['fine'] = got[0], None
+            view['want'] += 1
             try:
-                cap.config(text=got[1] + ' Drag to look around, scroll to zoom, double click to reset.')
-                summ.config(text='\n'.join(info.get('summary') or []))
+                cap.config(text=got[1])
+                build_key()
                 for w_ in jump.winfo_children(): w_.destroy()
-                tk.Label(jump, text='Zoom to', fg=FAINT, bg=INK, font=F_TINY).pack(side='left', padx=(0, 6))
-                for i_, st_ in enumerate(info.get('starts') or []):
-                    lab = 'Your start' if st_[3] == 'You' else 'Their start' if st_[3] == 'Them' else 'Start ' + st_[3][1:]
-                    ex_btn(jump, lab, lambda i_=i_: go_start(i_)).pack(side='left', padx=(0, 6))
-                ex_btn(jump, 'Whole map', reset).pack(side='left')
+                starts = got[0].info.get('starts') or []
+                if starts:
+                    tk.Label(jump, text='Zoom to', fg=FAINT, bg=INK, font=F_SMALL).pack(side='left', padx=(0, 6))
+                    for i_, st_ in enumerate(starts):
+                        ex_btn(jump, ex_start_title(st_[3]), lambda i_=i_: go_start(i_)).pack(side='left', padx=(0, 6))
+                    ex_btn(jump, 'Whole map', reset).pack(side='left')
             except tk.TclError: return
             reset()
         def waiting(text='Drawing the map...'):
@@ -10191,8 +10885,9 @@ def main():
             try: w_.destroy()
             except tk.TclError: pass
 
-    def show_example(geo, key_, mname, script, size, nplayers, resolved=None, cur=None):
-        """A free look map for the loading screen: an exact past game on this map, or a sketch (see example_source)."""
+    def show_example(geo, key_, mname, script, size, nplayers, resolved=None, cur=None, small=None):
+        """A free look map for the loading screen: an exact past game on this map, or a sketch (see example_source).
+        small: the smaller spot for it, when geo is the big one."""
         if ex['key'] == key_ and ex['win'] is not None: return      # already up for this game
         hide_example()
         ex['key'] = key_
@@ -10203,17 +10898,27 @@ def main():
 
         def build(got):
             if not loadw.showing: return
-            win, inner = ex_frame(geo)
+            old, ex['win'] = ex.get('win'), None
+            if old is not None:
+                try: old.destroy()
+                except tk.TclError: pass
+            big = small is not None and bool(load_settings().get('map_big', True))
+            spot_ = geo if big or small is None else small
+            win, inner = ex_frame(spot_)
             band = tk.Frame(inner, bg=PANEL, padx=10, pady=7); band.pack(fill='x', pady=(0, 6))
             tk.Label(band, text=mname, fg=GOLDC, bg=PANEL, font=(DISPLAY, 15, 'bold')).pack(side='left')
             tk.Label(band, text='EXAMPLE, NOT YOUR GAME', fg=INK, bg=REDC, font=F_TINY, padx=7,
                      pady=2).pack(side='left', padx=(10, 0))
             ex_btn(band, 'Close', hide_example, PANEL).pack(side='right')
-            ex_btn(band, 'New example', lambda: (ui['show'].waiting(), run_off(nxt, ui['show'], alive)),
+            if small is not None:
+                ex_btn(band, 'Smaller' if big else 'Bigger', lambda: (keep_setting(map_big=not big), build(ui['got'])),
+                       PANEL).pack(side='right', padx=(0, 6))
+            def another(g_): ui['got'] = g_; ui['show'](g_)
+            ex_btn(band, 'New example', lambda: (ui['show'].waiting(), run_off(nxt, another, alive)),
                    PANEL).pack(side='right', padx=(0, 6))
-            ui['show'] = ex_viewer(inner, geo[2] - 40)
+            ui['show'] = ex_viewer(inner, spot_[2] - 40)
             ex['win'] = win
-            ui['show'](got)
+            another(got)
 
         run_off(nxt, build, alive)
 
@@ -10251,15 +10956,28 @@ def main():
         return 0 <= x <= root.winfo_screenwidth() - 80 and 0 <= y <= root.winfo_screenheight() - 60
 
     def out_of_reads(win):
-        """Keep a window out of Wingman's own screen reads (unless you want it in your screenshots)."""
+        """Keep a window out of Wingman's own screen reads (unless you want it in your screenshots: then it is only
+        out of them for the moment the ranked screen is read, see aside)."""
         try:
             import ctypes
             win.update_idletasks()
             u_ = ctypes.windll.user32
             u_.GetAncestor.restype = ctypes.c_void_p
-            u_.SetWindowDisplayAffinity(ctypes.c_void_p(u_.GetAncestor(win.winfo_id(), 2)),
-                                        0 if load_settings().get('show_in_shots') else 0x11)
+            h_ = u_.GetAncestor(win.winfo_id(), 2)
+            shown = bool(load_settings().get('show_in_shots'))
+            u_.SetWindowDisplayAffinity(ctypes.c_void_p(h_), 0 if shown else 0x11)
+            if shown: pq.setdefault('hwnds', {})[h_] = win
         except Exception as e: log('map pool window: %r' % (e,))
+
+    def aside(on):
+        """The big map covers the very words that say this is still the ranked screen. Before each look the windows are
+        taken out of what a screen grab sees, and put back after it. On your screen nothing changes."""
+        import ctypes
+        hs = list(pq.get('hwnds') or {})
+        for h_ in hs:
+            if not ctypes.windll.user32.SetWindowDisplayAffinity(ctypes.c_void_p(h_), 0x11 if on else 0):
+                pq['hwnds'].pop(h_, None)                             # it has been closed
+        if on and hs: time.sleep(0.05)                                # takes a frame or two to count
 
     def drag_by(handles, win, key_):
         """Drag a window by its header. It stays where you put it."""
@@ -10358,16 +11076,28 @@ def main():
         light_pool()
 
     def look_round(name, again=False):
-        """The map you picked, big, over the left half of the ranked screen. The map pool with its ban boxes and
-        Find Match are on the right, so you can look at a map and ban it without closing anything."""
+        """The map you picked, over the whole ranked screen up to the list of maps. Smaller puts it over the left half
+        only: the ban boxes and Find Match are on the right, so you can look at a map and ban it without closing it."""
         info = (pq.get('found') or {}).get(name)
         if info is None: return
         players = pq.setdefault('players', int(load_settings().get('pool_players', 2)))
         if pq.get('view') is None:
             gx, gy, gw, gh = pq['rect']; s = gh / 1080.0
+            big = bool(load_settings().get('map_big', True)); pos_ = 'pool_big_pos' if big else 'pool_view_pos'
             left = max(gx + 8, gx + gw / 2 - 945 * s)
             geo = [int(left), int(gy + 110 * s), int(gx + gw / 2 - 60 * s - left), int(785 * s)]
-            saved = load_settings().get('pool_view_pos')
+            if big:
+                right = gx + gw - 8
+                try:                                                  # beside the list, unless you have put that elsewhere
+                    if pq['win'].winfo_x() > gx + gw * 0.75: right = min(right, pq['win'].winfo_x() - 8)
+                except (tk.TclError, AttributeError): pass
+                top = gy + 8
+                try:                                                  # and under Wingman's own panel, when that is up the top
+                    foot_ = root.winfo_y() + root.winfo_height()
+                    if root.winfo_viewable() and foot_ < gy + gh * 0.16 and root.winfo_x() < right: top = max(top, foot_ + 4)
+                except tk.TclError: pass
+                geo = [int(gx + 8), int(top), int(right - gx - 8), int(gy + gh - 8 - top)]
+            saved = load_settings().get(pos_)
             if saved and len(saved) == 2 and on_screen(*saved): geo[:2] = [int(v) for v in saved]
             win, inner = ex_frame(geo, 0.98)
             pq['view'] = win
@@ -10375,6 +11105,9 @@ def main():
             pq['title'] = tk.Label(band, text='', fg=GOLDC, bg=PANEL, font=(DISPLAY, 15, 'bold'), cursor='fleur')
             pq['title'].pack(side='left')
             ex_btn(band, 'Close', close_pool_map, PANEL).pack(side='right')
+            def resize():
+                n_ = pq.get('sel'); keep_setting(map_big=not big); close_pool_map(); look_round(n_)
+            ex_btn(band, 'Smaller' if big else 'Bigger', resize, PANEL).pack(side='right', padx=(0, 6))
             ex_btn(band, 'New example', lambda: look_round(pq.get('sel'), True), PANEL).pack(side='right', padx=(0, 6))
             sizes = tk.Frame(band, bg=PANEL); sizes.pack(side='right', padx=(0, 14))
             pq['sizes'] = {}
@@ -10387,8 +11120,10 @@ def main():
                                    wraplength=geo[2] - 40)
             pq['about'].pack(fill='x', pady=(0, 3))
             pq['show'] = ex_viewer(inner, geo[2] - 40)
-            drag_by((band, pq['title']), win, 'pool_view_pos')
+            drag_by((band, pq['title']), win, pos_)
             out_of_reads(win)
+            try: pq['win'].lift()
+            except (tk.TclError, AttributeError): pass
         pq['sel'] = name; light_pool()
         pq['gen'] += 1
         gen = pq['gen']
@@ -10414,7 +11149,7 @@ def main():
             def back():
                 if g is not None:
                     kept[key_] = g
-                    while len(kept) > 16: kept.popitem(last=False)
+                    while len(kept) > 8: kept.popitem(last=False)
                 if gen != pq['gen'] or pq.get('view') is None: return
                 if g is not None: pq['show'](g)
                 else: pq['show'].waiting('No example for %s: you have no past game on it, and its script could not be drawn.' % name)
@@ -10620,8 +11355,11 @@ def main():
                         exg = green
                     else:                                       # the whole middle of the loading screen
                         exg = (green[0], green[1], green[2], int((THEIRS + TH - YOURS) * s_))
-                    show_example(exg, (f, mname), mname, script_, size_, len(players) or 2,
-                                 resolved=res_, cur=f if lob else None)
+                    # or big: all of the left of the screen, up to the settings panel that says it is still loading
+                    wide = (int(x + 10 * s_), int(y + 44 * s_), int(w * 0.615 - 14 * s_), int(hh - 88 * s_))
+                    roomy = not (want_civ and opps) and wide[2] > exg[2] * 1.15
+                    show_example(wide if roomy else exg, (f, mname), mname, script_, size_, len(players) or 2,
+                                 resolved=res_, cur=f if lob else None, small=exg if roomy else None)
             if mname and want_map:
                 map_rec = short_record([g for g in load_stats()['games'] if g.get('map') == mname])
                 tips_ = map_tips(mname)
@@ -10847,6 +11585,7 @@ def main():
                         lambda: root.after(0, hide_pool),
                         lambda: loadw.showing or st.get('last') is not None or bool(st.get('hosting')),
                         lambda: load_settings().get('example_map_queue', True))
+    poolw.aside = aside
     poolw.start()
 
     def _alive(w_):
@@ -11878,7 +12617,7 @@ def main():
 
         Check(outer, text="Show your opponent's civ while the game loads", variable=cp_on).pack(fill='x')
         ex_on = tk.BooleanVar(value=cfg.get('example_map_loading', True))
-        Check(outer, text='Show an example map to look around while the game loads (made up, not your game)',
+        Check(outer, text='Show an example map to look around while the game loads (not your game)',
               variable=ex_on).pack(fill='x')
         pool_on = tk.BooleanVar(value=cfg.get('example_map_queue', True))
         Check(outer, text="List the maps on the ranked screen so I can look around them, before and while I queue",
