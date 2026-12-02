@@ -12,7 +12,7 @@
 # Opponent openings: looks up your opponent's recent public games and reads how they opened in each.
 import os, sys, re, json, glob, time, zlib, struct, collections, threading, difflib, tempfile, io, shutil, math
 
-VERSION = 'v211'
+VERSION = 'v212'
 FROZEN = bool(getattr(sys, 'frozen', False))   # the Wingman.exe build: everything bundled, no pip, no .bat
 
 def clean_env():
@@ -1914,7 +1914,9 @@ def game_seed(path):
         log('seed read failed: %r' % (e,)); return None
 
 def past_games_on(resolved, size, skip):
-    """Your finished games on this map, newest first, same size first: [(path, modified)]."""
+    """Your finished games on this map (one map id, or a set of ids that share its name), newest first,
+    same size first: [(path, modified)]."""
+    resolved = set(resolved) if isinstance(resolved, (set, list, tuple, frozenset)) else {resolved}
     same, other = [], []
     now = time.time()
     for p, t in sorted(_replay_entries(), key=lambda x: -x[1])[:600]:
@@ -1926,7 +1928,7 @@ def past_games_on(resolved, size, skip):
             got = EXACT_LOBBY[p] = (t, lob and (lob['resolved'], lob['selected'], lob.get('size')))
         if not got[1]: continue
         res, sel, sz = got[1]
-        if res != resolved: continue
+        if res not in resolved: continue
         (same if (not size or sz == size) else other).append((p, t))
     return same + other
 
@@ -6960,6 +6962,65 @@ class LoadWatcher(threading.Thread):
                 log('loading screen watch: %r' % (e,)); time.sleep(3)
 
 
+class PoolWatcher(threading.Thread):
+    """Spots the ranked matchmaking screen and reads the map pool it shows, so Wingman can put up example
+    maps of each one while you queue. Only reads what is on your screen; looks every few seconds, and not at
+    all in a game, on the loading screen, or while Wingman is clicking through the menus for you."""
+    def __init__(self, strings, match, show, hide, busy, on=lambda: True):
+        super().__init__(daemon=True)
+        self.marks = {_norm(clean(strings.get(str(k), d))) for k, d in
+                      ((170101, 'Ranked Queue'), (170102, 'Find Match'), (170100, 'Ranked'),
+                       ('IDS_MATCHMAKING_INVITE_TO_PARTY', 'Invite To Party'))} - {''}
+        self.match, self.show, self.hide, self.busy, self.on = match, show, hide, busy, on
+        self.up, self.names, self.misses, self.last_log = False, None, 0, 0
+        self.pause = False
+
+    def drop(self):
+        if self.up:
+            self.up, self.names = False, None; self.hide()
+
+    def run(self):
+        try:
+            read = _load_ocr(); grab = _grabber()
+        except Exception as e:
+            log('map pool watch off: %r' % (e,)); return
+        ctypes, wintypes, u, _ = _win()
+        me = os.getpid()
+        while True:
+            time.sleep(2.0 if self.up else 3.0)
+            try:
+                if self.pause or self.busy() or not self.on():
+                    self.misses = 0; self.drop(); continue
+                fg = u.GetForegroundWindow()
+                pid = wintypes.DWORD(); u.GetWindowThreadProcessId(fg, ctypes.byref(pid))
+                if pid.value == me: continue                   # you are using the pool window: leave it be
+                if not fg or not _proc_name(pid.value).startswith('aoe2de'):
+                    self.misses += 1
+                    if self.misses >= 2: self.drop()
+                    continue
+                x, y, w, hh = client_rect(fg)
+                if w < 400 or hh < 300: continue
+                full = read(*grab((x, y, w, hh, 1)), words=True)
+                joined = _norm(' '.join(t for t, _ in full))
+                marked = any(m in joined for m in self.marks)
+                found = self.match(full)
+                if len(found) >= 6 or (marked and len(found) >= 3):
+                    self.misses = 0
+                    names = tuple(n for n, _ in found)
+                    if not self.up or names != self.names:
+                        self.up, self.names = True, names
+                        log('map pool on screen: %s' % ', '.join(names))
+                        self.show(found, (x, y, w, hh))
+                else:
+                    if marked and found and time.time() - self.last_log > 30:
+                        self.last_log = time.time()
+                        log('ranked screen, but only read %d pool maps: %s' % (len(found), ', '.join(n for n, _ in found)))
+                    self.misses += 1
+                    if self.misses >= 2: self.drop()
+            except Exception as e:
+                log('map pool watch: %r' % (e,)); time.sleep(3)
+
+
 # ---------------------------------------------------------------- look and feel
 # One place for the colours and type, so the overlay, the civ boxes and the
 # settings window all read as the same app.
@@ -9643,9 +9704,189 @@ def main():
             except tk.TclError: pass
         boxes.clear()
 
-    # ------------------------------------------------ example map to look around while the game loads
+    # ------------------------------------------------ example maps to free look around: loading screen and ranked queue
     ex = {'win': None, 'key': None, 'gen': 0}
+    pq = {'win': None, 'names': None, 'gen': 0, 'closed_for': None, 'srcs': {}}
 
+    def ex_btn(parent, text, cmd, bg=INK, fg=GOLDC):
+        b_ = tk.Label(parent, text=text, fg=fg, bg=bg, font=F_SMALL, padx=8, pady=2, cursor='hand2',
+                      highlightthickness=1, highlightbackground=BORDER)
+        b_.bind('<Button-1>', lambda e: cmd())
+        b_.bind('<Enter>', lambda e: b_.config(fg=GOLDD))
+        b_.bind('<Leave>', lambda e: b_.config(fg=b_.base_fg))
+        b_.base_fg = fg
+        return b_
+
+    def example_source(mname, script, size, nplayers, ids, cur=None, loading=True):
+        """Hands out examples of one map, one after another, as (picture, caption). Called off the main thread.
+        Exact when it can be: the real map from one of your own past games on it, read from the recording.
+        On the loading screen that is never the game that is loading, nor any past game with its seed (and if
+        its seed can't be read, only sketches). In the queue there is no game yet. With no past game on the map,
+        a sketch from the map script with a fresh random seed of its own."""
+        past = {'list': None, 'next': 0, 'seed': None}
+
+        def exact_next():
+            if not ids or not ensure_mgz(): return None
+            if past['list'] is None:
+                if loading:
+                    past['seed'] = game_seed(cur) if cur else None
+                    if past['seed'] is None:      # this game's seed unread: can't rule a fixed seed out, so sketch
+                        past['list'] = []; return None
+                import random
+                lst = past_games_on(ids, size, cur)[:40]
+                random.shuffle(lst)
+                past['list'] = lst
+            lst = past['list']
+            for _ in range(len(lst)):
+                p_, t_ = lst[past['next'] % len(lst)]; past['next'] += 1
+                try:
+                    m = exact_map(p_)
+                    if not m or (loading and (m.get('seed') is None or m['seed'] == past['seed'])): continue
+                    when = time.strftime('%d %b %Y', time.localtime(t_)).lstrip('0')
+                    more = (' %d of your past games on it: New example shows another.' % len(lst)) if len(lst) > 1 else ''
+                    return (render_example(m, game_colours()[0]),
+                            'The real %s from your game on %s, exactly as the game made it.%s%s'
+                            % (mname, when, ' Not this game.' if loading else '', more))
+                except Exception as e:
+                    log('exact map %s: %r' % (os.path.basename(p_), e))
+            return None
+
+        def nxt():
+            import random
+            got = None
+            try: got = exact_next()
+            except Exception as e: log('exact example failed: %r' % (e,))
+            if got is None and script:
+                seed = random.SystemRandom().getrandbits(48)        # fresh every time, nothing to do with any game
+                try:
+                    m = example_map(INST[0], script, size, nplayers, seed)
+                    if m:
+                        got = (render_example(m, game_colours()[0], seed),
+                               'A sketch of %s from the map script with a fresh random seed. You have no past game on '
+                               'this map yet to show it exactly.%s' % (mname, ' Your real map will be different.' if loading else ''))
+                except Exception as e:
+                    log('example map failed: %r' % (e,))
+            return got
+        return nxt
+
+    def run_off(fn, then, alive):
+        """fn() on a worker thread, then(result) back on the main thread if alive() still says so."""
+        def work():
+            got = fn()
+            def back():
+                if alive() and got is not None: then(got)
+            try: root.after(0, back)
+            except Exception: pass
+        threading.Thread(target=work, daemon=True).start()
+
+    def ex_viewer(parent, wrap):
+        """The pan and zoom map with its caption and key. Returns show((picture, caption))."""
+        from PIL import Image, ImageTk
+        view = {'img': None, 'z': 1.0, 'cx': 0.0, 'cy': 0.0, 'drag': None, 'busy': False, 'photo': None}
+        cap = tk.Label(parent, text='Drawing the map...', fg=MUT, bg=INK, font=F_SMALL, anchor='w', justify='left',
+                       wraplength=max(200, wrap))
+        cap.pack(fill='x')
+        foot = tk.Frame(parent, bg=INK); foot.pack(side='bottom', fill='x', pady=(6, 0))
+        for k_, label_ in EX_LEGEND:
+            sw = tk.Frame(foot, bg='#%02x%02x%02x' % EX_OBJ_COLOUR[k_], width=8, height=8,
+                          highlightthickness=1, highlightbackground=BORDER)
+            sw.pack(side='left', padx=(0, 4)); sw.pack_propagate(False)
+            tk.Label(foot, text=label_, fg=MUT, bg=INK, font=F_TINY).pack(side='left', padx=(0, 9))
+        zl = tk.Label(foot, text='', fg=FAINT, bg=INK, font=F_TINY)
+        zl.pack(side='right')
+        cv = tk.Canvas(parent, bg=INK, highlightthickness=0, bd=0, cursor='fleur')
+        cv.pack(fill='both', expand=True, pady=(6, 0))
+        item = cv.create_image(0, 0, anchor='nw')
+
+        def fit():
+            cw, ch = max(10, cv.winfo_width()), max(10, cv.winfo_height())
+            iw, ih = view['img'].size
+            return cw, ch, min(cw / float(iw), ch / float(ih))
+
+        def draw():
+            view['busy'] = False
+            if view['img'] is None: return
+            try:
+                cw, ch, f0 = fit()
+                iw, ih = view['img'].size
+                sc = f0 * view['z']
+                hw, hh = cw / 2.0 / sc, ch / 2.0 / sc
+                # keep the map on screen: you can look right to its edges but not lose it
+                view['cx'] = min(max(view['cx'], min(hw, iw / 2.0)), max(iw - hw, iw / 2.0))
+                view['cy'] = min(max(view['cy'], min(hh, ih / 2.0)), max(ih - hh, ih / 2.0))
+                box = (view['cx'] - hw, view['cy'] - hh, view['cx'] + hw, view['cy'] + hh)
+                rs = Image.NEAREST if sc >= 1.6 else Image.BILINEAR
+                try: out = view['img'].transform((cw, ch), Image.EXTENT, box, rs, fillcolor=EX_BG)
+                except TypeError: out = view['img'].transform((cw, ch), Image.EXTENT, box, rs)
+                view['photo'] = ImageTk.PhotoImage(out)
+                cv.itemconfig(item, image=view['photo'])
+                if view['z'] > 1.01: zl.config(text='zoom %.1fx' % view['z'])
+            except tk.TclError:
+                pass
+            except Exception as e:
+                log('example map draw: %r' % (e,))
+
+        def later():
+            if not view['busy']:
+                view['busy'] = True
+                try: cv.after(15, draw)
+                except tk.TclError: view['busy'] = False
+
+        def reset(_e=None):
+            if view['img'] is None: return
+            view['z'] = 1.0; view['cx'], view['cy'] = view['img'].size[0] / 2.0, view['img'].size[1] / 2.0
+            later()
+
+        def press(e):
+            view['drag'] = (e.x, e.y, view['cx'], view['cy'])
+        def motion(e):
+            if not view['drag'] or view['img'] is None: return
+            x0, y0, cx0, cy0 = view['drag']; sc = fit()[2] * view['z']
+            view['cx'], view['cy'] = cx0 - (e.x - x0) / sc, cy0 - (e.y - y0) / sc
+            later()
+        def wheel(e, d=None):
+            if view['img'] is None: return
+            d = d if d is not None else (1 if e.delta > 0 else -1)
+            cw, ch, f0 = fit()
+            sc = f0 * view['z']
+            bx_ = view['cx'] + (e.x - cw / 2.0) / sc; by_ = view['cy'] + (e.y - ch / 2.0) / sc
+            view['z'] = min(8.0, max(1.0, view['z'] * (1.25 if d > 0 else 0.8)))
+            sc = f0 * view['z']
+            view['cx'], view['cy'] = bx_ - (e.x - cw / 2.0) / sc, by_ - (e.y - ch / 2.0) / sc
+            later()
+        cv.bind('<ButtonPress-1>', press)
+        cv.bind('<B1-Motion>', motion)
+        cv.bind('<ButtonRelease-1>', lambda e: view.update(drag=None))
+        cv.bind('<Double-Button-1>', reset)
+        cv.bind('<MouseWheel>', wheel)
+        cv.bind('<Button-4>', lambda e: wheel(e, 1)); cv.bind('<Button-5>', lambda e: wheel(e, -1))
+        cv.bind('<Enter>', lambda e: cv.focus_set())
+        cv.bind('<Configure>', lambda e: later())
+
+        def show(got):
+            view['img'] = got[0]
+            try: cap.config(text=got[1] + ' Drag to look around, scroll to zoom, double click to reset.')
+            except tk.TclError: return
+            reset()
+        def waiting(text='Drawing the map...'):
+            try: cap.config(text=text)
+            except tk.TclError: pass
+        show.waiting = waiting
+        return show
+
+    def ex_frame(geo, alpha=0.96):
+        """A borderless, always on top window in Wingman's frame. Returns (window, inner frame)."""
+        bx, by, bw, bh = geo
+        win = tk.Toplevel(root); win.overrideredirect(True); win.attributes('-topmost', True)
+        try: win.attributes('-alpha', alpha)
+        except tk.TclError: pass
+        win.configure(bg=GOLDC)
+        shell = tk.Frame(win, bg=BORDER); shell.pack(fill='both', expand=True, padx=2, pady=2)
+        inner = tk.Frame(shell, bg=INK, padx=12, pady=10); inner.pack(fill='both', expand=True, padx=1, pady=1)
+        win.geometry('%dx%d+%d+%d' % (bw, bh, bx, by))
+        return win, inner
+
+    # ---- the loading screen one
     def hide_example():
         ex['gen'] += 1; ex['key'] = None
         w_, ex['win'] = ex.get('win'), None
@@ -9654,181 +9895,144 @@ def main():
             except tk.TclError: pass
 
     def show_example(geo, key_, mname, script, size, nplayers, resolved=None, cur=None):
-        """A free look map for the loading screen. Exact when it can be: the real map from one of your own
-        past games on this map type (never this game, never one with this game's seed). Otherwise a sketch
-        from the map script with a fresh random seed of its own."""
+        """A free look map for the loading screen: an exact past game on this map, or a sketch (see example_source)."""
         if ex['key'] == key_ and ex['win'] is not None: return      # already up for this game
         hide_example()
         ex['key'] = key_
         gen = ex['gen']
-        view = {'img': None, 'z': 1.0, 'cx': 0.0, 'cy': 0.0, 'drag': None, 'busy': False, 'photo': None}
+        nxt = example_source(mname, script, size, nplayers, {resolved} if resolved is not None else set(), cur, True)
+        alive = lambda: gen == ex['gen']
+        ui = {}
 
-        past = {'list': None, 'next': 0, 'seed': None}
-
-        def exact_next():
-            """(picture, caption) from the next of your past games on this map, or None."""
-            if resolved is None or not ensure_mgz(): return None
-            if past['list'] is None:
-                past['seed'] = game_seed(cur) if cur else None
-                if past['seed'] is None:          # this game's seed unread: can't rule a fixed seed out, so sketch
-                    past['list'] = []; return None
-                import random
-                lst = past_games_on(resolved, size, cur)[:40]
-                random.shuffle(lst)
-                past['list'] = lst
-            lst = past['list']
-            for _ in range(len(lst)):
-                p_, t_ = lst[past['next'] % len(lst)]; past['next'] += 1
-                try:
-                    m = exact_map(p_)
-                    if not m or m.get('seed') is None or m['seed'] == past['seed']: continue
-                    when = time.strftime('%d %b %Y', time.localtime(t_)).lstrip('0')
-                    more = (' %d of your past games on it: New example shows another.' % len(lst)) if len(lst) > 1 else ''
-                    return (render_example(m, game_colours()[0]),
-                            'The real %s from your game on %s, exactly as the game made it. Not this game.%s '
-                            'Drag to look around, scroll to zoom, double click to reset.' % (mname, when, more))
-                except Exception as e:
-                    log('exact map %s: %r' % (os.path.basename(p_), e))
-            return None
-
-        def make(then):
-            """Build the next example off the main thread, then hand (picture, caption) to `then` on it."""
-            import random
-            seed = random.SystemRandom().getrandbits(48)            # fresh every time, nothing to do with the game
-            def work():
-                got = None
-                try: got = exact_next()
-                except Exception as e: log('exact example failed: %r' % (e,))
-                if got is None:
-                    try:
-                        m = example_map(INST[0], script, size, nplayers, seed)
-                        if m:
-                            got = (render_example(m, game_colours()[0], seed),
-                                   'A sketch of %s from the map script with a fresh random seed. You have no past game '
-                                   'on this map yet to show it exactly. Your real map will be different. Drag to look '
-                                   'around, scroll to zoom, double click to reset.' % mname)
-                    except Exception as e:
-                        log('example map failed: %r' % (e,))
-                def back():
-                    if gen == ex['gen'] and got is not None: then(got)
-                try: root.after(0, back)
-                except Exception: pass
-            threading.Thread(target=work, daemon=True).start()
-
-        def build(pic):
+        def build(got):
             if not loadw.showing: return
-            from PIL import Image, ImageTk
-            bx, by, bw, bh = geo
-            win = tk.Toplevel(root); win.overrideredirect(True); win.attributes('-topmost', True)
-            try: win.attributes('-alpha', 0.96)
-            except tk.TclError: pass
-            win.configure(bg=GOLDC)
-            shell = tk.Frame(win, bg=BORDER); shell.pack(fill='both', expand=True, padx=2, pady=2)
-            inner = tk.Frame(shell, bg=INK, padx=12, pady=10); inner.pack(fill='both', expand=True, padx=1, pady=1)
-            band = tk.Frame(inner, bg=PANEL, padx=10, pady=7); band.pack(fill='x')
-            top = tk.Frame(band, bg=PANEL); top.pack(fill='x')
-            tk.Label(top, text=mname, fg=GOLDC, bg=PANEL, font=(DISPLAY, 15, 'bold')).pack(side='left')
-            tk.Label(top, text='EXAMPLE, NOT YOUR GAME', fg=INK, bg=REDC, font=F_TINY, padx=7,
+            win, inner = ex_frame(geo)
+            band = tk.Frame(inner, bg=PANEL, padx=10, pady=7); band.pack(fill='x', pady=(0, 6))
+            tk.Label(band, text=mname, fg=GOLDC, bg=PANEL, font=(DISPLAY, 15, 'bold')).pack(side='left')
+            tk.Label(band, text='EXAMPLE, NOT YOUR GAME', fg=INK, bg=REDC, font=F_TINY, padx=7,
                      pady=2).pack(side='left', padx=(10, 0))
-            def btn(parent, text, cmd):
-                b_ = tk.Label(parent, text=text, fg=GOLDC, bg=INK, font=F_SMALL, padx=8, pady=2, cursor='hand2',
-                              highlightthickness=1, highlightbackground=BORDER)
-                b_.bind('<Button-1>', lambda e: cmd())
-                b_.bind('<Enter>', lambda e: b_.config(fg=GOLDD))
-                b_.bind('<Leave>', lambda e: b_.config(fg=GOLDC))
-                return b_
-            btn(top, 'Close', hide_example).pack(side='right')
-            btn(top, 'New example', reroll).pack(side='right', padx=(0, 6))
-            cap = tk.Label(band, text='', fg=MUT, bg=PANEL, font=F_SMALL, anchor='w', justify='left',
-                           wraplength=max(200, bw - 60))
-            cap.pack(fill='x', pady=(3, 0))
-            view['cap'] = cap
-            foot = tk.Frame(inner, bg=INK); foot.pack(side='bottom', fill='x', pady=(6, 0))
-            for k_, label_ in EX_LEGEND:
-                sw = tk.Frame(foot, bg='#%02x%02x%02x' % EX_OBJ_COLOUR[k_], width=8, height=8,
-                              highlightthickness=1, highlightbackground=BORDER)
-                sw.pack(side='left', padx=(0, 4)); sw.pack_propagate(False)
-                tk.Label(foot, text=label_, fg=MUT, bg=INK, font=F_TINY).pack(side='left', padx=(0, 10))
-            zl = tk.Label(foot, text='', fg=FAINT, bg=INK, font=F_TINY); zl.pack(side='right')
-            cv = tk.Canvas(inner, bg=INK, highlightthickness=0, bd=0, cursor='fleur')
-            cv.pack(fill='both', expand=True, pady=(6, 0))
-            item = cv.create_image(0, 0, anchor='nw')
-            win.geometry('%dx%d+%d+%d' % (bw, bh, bx, by))
+            ex_btn(band, 'Close', hide_example, PANEL).pack(side='right')
+            ex_btn(band, 'New example', lambda: (ui['show'].waiting(), run_off(nxt, ui['show'], alive)),
+                   PANEL).pack(side='right', padx=(0, 6))
+            ui['show'] = ex_viewer(inner, geo[2] - 40)
             ex['win'] = win
+            ui['show'](got)
 
-            def fit():
-                cw, ch = max(10, cv.winfo_width()), max(10, cv.winfo_height())
-                iw, ih = view['img'].size
-                return cw, ch, min(cw / float(iw), ch / float(ih))
+        run_off(nxt, build, alive)
 
-            def draw():
-                view['busy'] = False
-                if view['img'] is None or ex['win'] is not win: return
-                try:
-                    cw, ch, f0 = fit()
-                    iw, ih = view['img'].size
-                    sc = f0 * view['z']
-                    hw, hh = cw / 2.0 / sc, ch / 2.0 / sc
-                    # keep the map on screen: you can look right to its edges but not lose it
-                    view['cx'] = min(max(view['cx'], min(hw, iw / 2.0)), max(iw - hw, iw / 2.0))
-                    view['cy'] = min(max(view['cy'], min(hh, ih / 2.0)), max(ih - hh, ih / 2.0))
-                    box = (view['cx'] - hw, view['cy'] - hh, view['cx'] + hw, view['cy'] + hh)
-                    rs = Image.NEAREST if sc >= 1.6 else Image.BILINEAR
-                    try: out = view['img'].transform((cw, ch), Image.EXTENT, box, rs, fillcolor=EX_BG)
-                    except TypeError: out = view['img'].transform((cw, ch), Image.EXTENT, box, rs)
-                    view['photo'] = ImageTk.PhotoImage(out)
-                    cv.itemconfig(item, image=view['photo'])
-                    zl.config(text='zoom %.1fx' % view['z'])
-                except Exception as e:
-                    log('example map draw: %r' % (e,))
+    # ---- the ranked queue one: every map in the pool on screen, pick one to look around it
+    pool_names = {}                                     # squashed name -> (name, {map ids})
 
-            def later():
-                if not view['busy']:
-                    view['busy'] = True; win.after(15, draw)
+    def match_pool(lines):
+        """The map pool's names, in the order the screen shows them: [(name, {ids})]."""
+        if not pool_names:
+            for r_ in maps:
+                nm, _ = map_name_desc(maps, strings, r_)
+                k = _norm(nm or '')
+                if len(k) < 4 or 'random' in k: continue
+                pool_names.setdefault(k, (nm, set()))[1].add(r_)
+        hits = []
+        for li, (t, _) in enumerate(lines):
+            n = _norm(t)
+            for k, v in pool_names.items():
+                pos = n.find(k)
+                if pos >= 0: hits.append((li, pos, k, v))
+        keys = {h[2] for h in hits}
+        out, seen = [], set()
+        for li, pos, k, v in sorted(hits, key=lambda h: (h[0], h[1])):
+            if k in seen or any(k != k2 and k in k2 for k2 in keys): continue   # 'Nomad' inside 'Land Nomad'
+            seen.add(k); out.append((v[0], v[1]))
+        return out
 
-            def reset(_e=None):
-                if view['img'] is None: return
-                view['z'] = 1.0; view['cx'], view['cy'] = view['img'].size[0] / 2.0, view['img'].size[1] / 2.0
-                later()
+    def pool_size(n):
+        return EX_SIZES.get(n, 120)
 
-            def press(e):
-                view['drag'] = (e.x, e.y, view['cx'], view['cy'])
-            def motion(e):
-                if not view['drag'] or view['img'] is None: return
-                x0, y0, cx0, cy0 = view['drag']; sc = fit()[2] * view['z']
-                view['cx'], view['cy'] = cx0 - (e.x - x0) / sc, cy0 - (e.y - y0) / sc
-                later()
-            def wheel(e, d=None):
-                if view['img'] is None: return
-                d = d if d is not None else (1 if e.delta > 0 else -1)
-                cw, ch, f0 = fit()
-                sc = f0 * view['z']
-                bx_ = view['cx'] + (e.x - cw / 2.0) / sc; by_ = view['cy'] + (e.y - ch / 2.0) / sc
-                view['z'] = min(8.0, max(1.0, view['z'] * (1.25 if d > 0 else 0.8)))
-                sc = f0 * view['z']
-                view['cx'], view['cy'] = bx_ - (e.x - cw / 2.0) / sc, by_ - (e.y - ch / 2.0) / sc
-                later()
-            cv.bind('<ButtonPress-1>', press)
-            cv.bind('<B1-Motion>', motion)
-            cv.bind('<ButtonRelease-1>', lambda e: view.update(drag=None))
-            cv.bind('<Double-Button-1>', reset)
-            cv.bind('<MouseWheel>', wheel)
-            cv.bind('<Button-4>', lambda e: wheel(e, 1)); cv.bind('<Button-5>', lambda e: wheel(e, -1))
-            cv.bind('<Enter>', lambda e: cv.focus_set())
-            cv.bind('<Configure>', lambda e: later())
-            view['redraw'], view['reset'] = later, reset
-            show(pic)
-
-        def show(got):
-            view['img'] = got[0]
-            try: view['cap'].config(text=got[1])
+    def hide_pool(forget=False):
+        pq['gen'] += 1
+        w_, pq['win'] = pq.get('win'), None
+        if forget: pq['names'] = None
+        if w_ is not None:
+            try:
+                cfg_p = load_settings()
+                cfg_p['pool_geo'] = [w_.winfo_x(), w_.winfo_y(), w_.winfo_width(), w_.winfo_height()]
+                save_settings(cfg_p)
             except Exception: pass
-            view.get('reset', lambda: None)()
+            try: w_.destroy()
+            except tk.TclError: pass
 
-        def reroll():
-            make(show)
+    def show_pool(found, rect):
+        """The ranked screen's map pool: a list of its maps and the free look map of whichever you pick."""
+        names = tuple(n for n, _ in found)
+        if pq['win'] is not None and pq['names'] == names: return
+        if pq['closed_for'] == names: return            # you closed it for this pool
+        hide_pool()
+        pq['names'] = names
+        gen = pq['gen']
+        alive = lambda: gen == pq['gen']
+        gx, gy, gw, gh = rect
+        saved = load_settings().get('pool_geo')
+        if saved and len(saved) == 4 and saved[2] > 200 and saved[3] > 200:
+            geo = tuple(int(v) for v in saved)
+        else:                                           # bottom right of the game, clear of the Find Match button
+            bw, bh = int(min(860, gw * 0.46)), int(min(600, gh * 0.58))
+            geo = (gx + gw - bw - int(gw * 0.02), gy + gh - bh - int(gh * 0.1), bw, bh)
+        win, inner = ex_frame(geo)
+        pq['win'] = win
+        band = tk.Frame(inner, bg=PANEL, padx=10, pady=7, cursor='fleur'); band.pack(fill='x', pady=(0, 6))
+        tk.Label(band, text='Map pool', fg=GOLDC, bg=PANEL, font=(DISPLAY, 15, 'bold')).pack(side='left')
+        tk.Label(band, text='EXAMPLE MAPS', fg=INK, bg=GOLDC, font=F_TINY, padx=7,
+                 pady=2).pack(side='left', padx=(10, 0))
+        def close():
+            pq['closed_for'] = names; hide_pool()
+        ex_btn(band, 'Close', close, PANEL).pack(side='right')
+        newb = ex_btn(band, 'New example', lambda: pick(pq.get('sel'), True), PANEL)
+        newb.pack(side='right', padx=(0, 6))
+        # drag the header to move it out of the way; it stays where you put it
+        def grab_(e): band.start = (e.x_root, e.y_root, win.winfo_x(), win.winfo_y())
+        def move_(e):
+            if getattr(band, 'start', None):
+                x0, y0, wx, wy = band.start
+                win.geometry('+%d+%d' % (wx + e.x_root - x0, wy + e.y_root - y0))
+        band.bind('<ButtonPress-1>', grab_); band.bind('<B1-Motion>', move_)
+        body = tk.Frame(inner, bg=INK); body.pack(fill='both', expand=True)
+        side = tk.Frame(body, bg=INK); side.pack(side='left', fill='y', padx=(0, 10))
+        right = tk.Frame(body, bg=INK); right.pack(side='left', fill='both', expand=True)
+        show = ex_viewer(right, geo[2] - 200)
+        btns = {}
 
-        make(build)
+        last = {}                                       # the example each map is showing, kept when you flick back
+
+        def pick(name, again=False):
+            if name is None: return
+            info = dict(found).get(name)
+            if info is None: return
+            pq['sel'] = name
+            for n_, b_ in btns.items():
+                on = n_ == name
+                b_.base_fg = INK if on else GOLDC
+                b_.config(bg=GOLDC if on else INK, fg=b_.base_fg)
+            if name in last and not again:
+                show(last[name]); return
+            src = pq['srcs'].get(name)
+            if src is None:
+                res_ = next((r_ for r_ in sorted(info) if (maps.get(r_) or {}).get('script_filename')), None)
+                script_ = (maps.get(res_) or {}).get('script_filename') if res_ is not None else None
+                src = pq['srcs'][name] = example_source(name, script_, pool_size(2), 2, info, None, False)
+            show.waiting()
+            def got_(g):
+                last[name] = g
+                if pq.get('sel') == name: show(g)
+            run_off(src, got_, alive)
+
+        tk.Label(side, text='Pick a map', fg=MUT, bg=INK, font=F_TINY, anchor='w').pack(fill='x', pady=(0, 4))
+        for nm in names:
+            b_ = ex_btn(side, nm, lambda n_=nm: pick(n_))
+            b_.config(anchor='w', width=16)
+            b_.pack(fill='x', pady=1)
+            btns[nm] = b_
+        tk.Label(side, text='Read off the ranked\nscreen. Examples only,\nnot your next game.', fg=FAINT, bg=INK,
+                 font=F_TINY, anchor='w', justify='left').pack(fill='x', side='bottom', pady=(8, 0))
+        pick(names[0])
 
     def crest(parent, letter, colour, size=38):
         """A small shield with the civ's initial, in that player's colour."""
@@ -10249,6 +10453,14 @@ def main():
             return True
     loadw.started = game_starting
     loadw.start()
+
+    def pool_gone():
+        pq['closed_for'] = None; hide_pool(forget=True)
+    poolw = PoolWatcher(strings, match_pool, lambda found, rect: root.after(0, lambda: show_pool(found, rect)),
+                        lambda: root.after(0, pool_gone),
+                        lambda: loadw.showing or st.get('last') is not None or bool(st.get('hosting')),
+                        lambda: load_settings().get('example_map_queue', True))
+    poolw.start()
 
     def _alive(w_):
         try: return bool(w_.winfo_exists())
@@ -11281,6 +11493,9 @@ def main():
         ex_on = tk.BooleanVar(value=cfg.get('example_map_loading', True))
         Check(outer, text='Show an example map to look around while the game loads (made up, not your game)',
               variable=ex_on).pack(fill='x')
+        pool_on = tk.BooleanVar(value=cfg.get('example_map_queue', True))
+        Check(outer, text="Show example maps of the ranked map pool while you queue",
+              variable=pool_on).pack(fill='x')
 
         fg_on = tk.BooleanVar(value=cfg.get('focus_game', True))
         Check(outer, text='Bring the game to the front when it starts', variable=fg_on, fg=TXT, bg=INK,
@@ -11528,6 +11743,7 @@ def main():
                     'feudal_pop': int(typed_number(fp_e.get(), cfg.get('feudal_pop', FEUDAL_NOTE_POP), 5, 60)),
                     'civ_panel_loading': bool(cp_on.get()),
                     'example_map_loading': bool(ex_on.get()),
+                    'example_map_queue': bool(pool_on.get()),
                     'admin_auto': bool(ad_on.get()),
                     'friends': list(friends), 'friend_discord': dict(fdisc),
                     'live_pause_key': (lv['live_pause_key'].get().strip().upper()
@@ -12078,13 +12294,14 @@ def main():
         cfg = load_settings()
         STOP.clear()
         st['hosting'] = True; watcher.pause = True; loadw.pause = True
+        poolw.pause = True; poolw.drop()                    # nothing of ours over the menus it clicks through
         btn = host_btn
         st['btn_text'] = btn.cget('text'); btn.config(text='\u25A0 Stop', bg=RED)
         host_msg.config(text='Running... keep your hands off the mouse for a moment.')
         def say(t): root.after(0, lambda: host_msg.config(text=t))
         def done(ok):
             def fin():
-                st['hosting'] = False; watcher.pause = False; loadw.pause = False
+                st['hosting'] = False; watcher.pause = False; loadw.pause = False; poolw.pause = False
                 btn.config(text=st.get('btn_text', btn.cget('text')), bg=GOLD)
             root.after(0, fin)
         job = HostInvite(strings, cfg, say, done, True) if send_only else RankedParty(strings, cfg, say, done)
