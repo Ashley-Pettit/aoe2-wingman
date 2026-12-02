@@ -12,7 +12,7 @@
 # Opponent openings: looks up your opponent's recent public games and reads how they opened in each.
 import os, sys, re, json, glob, time, zlib, struct, collections, threading, difflib, tempfile, io, shutil, math
 
-VERSION = 'v214'
+VERSION = 'v215'
 FROZEN = bool(getattr(sys, 'frozen', False))   # the Wingman.exe build: everything bundled, no pip, no .bat
 
 def clean_env():
@@ -3921,6 +3921,14 @@ def latest_release(fresh=False):
     _REL['err'] = False
     try:
         got = json.loads(web_fetch(RELEASES_API, {'Accept': 'application/vnd.github+json'}, timeout=15)[1].decode('utf-8'))
+        # GitHub's list leaves a release out when its tag points at the same commit as another one (exe-v214
+        # went missing that way), so ask for the newest one by itself too
+        try:
+            newest = json.loads(web_fetch(RELEASES_API.split('?')[0] + '/latest',
+                                          {'Accept': 'application/vnd.github+json'}, timeout=15)[1].decode('utf-8'))
+            if isinstance(got, list) and isinstance(newest, dict) and newest.get('tag_name'): got = [newest] + got
+        except Exception as e:
+            log('release check (latest): %r' % (e,))
         # The newest release that has its Wingman.exe up. Each publish makes the release first and
         # the exe lands a couple of minutes later, so the very newest one can still be empty.
         best = None
