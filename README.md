@@ -327,6 +327,7 @@ Both are in Settings:
 
 - **Loading screen cheat sheet.** A quick reminder about your civ and theirs while the game loads. Off until you switch it on.
 - **Example map while loading.** A map of the same type to drag around and zoom into while the game loads. When you have played that map before it is exact: the real map from one of your own past games, read from its recording, tile for tile (New example flicks through others). Never the game that is loading, and never a past game with the same seed. With no past game on that map it falls back to a sketch from the map script with a fresh random seed. A hidden map gets no example. On by default; switch it off in Settings.
+- **Map pool while you queue.** On the ranked screen Wingman reads the map pool shown there and opens a small Map pool window: pick any map in the pool and drag or zoom around an example of it (exact from your own past games on that map, otherwise a sketch from its map script). Drag the header to move it; it remembers where you put it. Close hides it until you next open the ranked screen. Switch it off in Settings.
 - **Mod clash check.** Finds mods that are getting in each other's way.
 
 Your settings and record are saved separately from the app, so updating never loses them.
