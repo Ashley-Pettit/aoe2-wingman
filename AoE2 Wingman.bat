@@ -12,7 +12,7 @@
 # Opponent openings: looks up your opponent's recent public games and reads how they opened in each.
 import os, sys, re, json, glob, time, zlib, struct, collections, threading, difflib, tempfile, io, shutil, math
 
-VERSION = 'v213'
+VERSION = 'v214'
 FROZEN = bool(getattr(sys, 'frozen', False))   # the Wingman.exe build: everything bundled, no pip, no .bat
 
 def clean_env():
@@ -1841,15 +1841,116 @@ def render_example(m, colours=None, seed=0):
     img = Image.new('RGB', (G, G)); img.putdata(data)
     return _ex_finish(img, m, colours)
 
+EX_GROUP = {'gold': 2.5, 'stone': 2.5, 'berries': 2.5, 'relic': 0.5, 'fish': 3.0,
+            'herd': 4.0, 'deer': 4.5, 'boar': 3.0}           # how close two of a kind are to count as one lot
+EX_NAMES = {'gold': ('Gold', 'Gold'), 'stone': ('Stone', 'Stone'), 'berries': ('Berries', 'Berries'),
+            'herd': ('Sheep', 'Sheep'), 'deer': ('Deer', 'Deer'), 'boar': ('Boar', 'Boar'),
+            'relic': ('Relic', 'Relics'), 'fish': ('Fish', 'Fish')}
+EX_AREA = 32                                                    # tiles around a Town Centre counted as its start
+
+EX_MARK = {   # kind -> (shape, fill, outline)
+    'gold': ('square', (250, 204, 40), (40, 30, 0)), 'stone': ('square', (184, 188, 194), (30, 30, 30)),
+    'berries': ('circle', (222, 80, 214), (40, 0, 40)), 'herd': ('circle', (255, 255, 255), (20, 20, 20)),
+    'deer': ('triangle', (226, 178, 120), (40, 24, 8)), 'boar': ('diamond', (196, 70, 40), (255, 235, 220)),
+    'relic': ('diamond', (255, 255, 255), (120, 60, 160)), 'fish': ('circle', (130, 220, 255), (10, 40, 70)),
+}
+_EX_FONTS = {}
+
+def ex_font(size):
+    """A bold font for the counts, from Windows when it is there."""
+    if size not in _EX_FONTS:
+        from PIL import ImageFont
+        f = None
+        for name in ('segoeuib.ttf', 'arialbd.ttf', 'DejaVuSans-Bold.ttf'):
+            try: f = ImageFont.truetype(name, size); break
+            except Exception: pass
+        _EX_FONTS[size] = f or ImageFont.load_default()
+    return _EX_FONTS[size]
+
+def ex_icon(d, kind, x, y, r):
+    """One resource marker, centred on x, y, about 2r across."""
+    shape, fill, line = EX_MARK.get(kind, ('circle', (255, 255, 255), (0, 0, 0)))
+    w = 2 if r >= 6 else 1
+    if shape == 'square': d.rectangle([x - r * 0.85, y - r * 0.85, x + r * 0.85, y + r * 0.85], fill=fill, outline=line, width=w)
+    elif shape == 'triangle': d.polygon([(x, y - r), (x + r, y + r * 0.8), (x - r, y + r * 0.8)], fill=fill, outline=line)
+    elif shape == 'diamond': d.polygon([(x, y - r * 1.1), (x + r, y), (x, y + r * 1.1), (x - r, y)], fill=fill, outline=line)
+    else: d.ellipse([x - r, y - r, x + r, y + r], fill=fill, outline=line, width=w)
+
+def ex_legend_icon(kind, r=6):
+    from PIL import Image, ImageDraw
+    im = Image.new('RGB', (2 * r + 4, 2 * r + 4), EX_BG)
+    ex_icon(ImageDraw.Draw(im), kind, r + 2, r + 2, r)
+    return im
+
+def ex_lots(m):
+    """The resources as lots (a gold mine, a pair of sheep, a deer herd): [(kind, x, y, count)] in tiles,
+    the middle of each lot. Shown as one marker with its count, so you can see at a glance what is where."""
+    by = collections.defaultdict(list)
+    for o in m['objs']:
+        kind, x, y = o[:3]
+        if kind in EX_GROUP: by[kind].append((x + 0.5, y + 0.5))
+    out = []
+    for kind, pts in by.items():
+        r2 = EX_GROUP[kind] ** 2
+        left = list(range(len(pts)))
+        while left:
+            grp = [left.pop()]; i = 0
+            while i < len(grp):                                 # everything joined to the lot by a short hop
+                gx, gy = pts[grp[i]]
+                near = [j for j in left if (pts[j][0] - gx) ** 2 + (pts[j][1] - gy) ** 2 <= r2]
+                for j in near: left.remove(j)
+                grp += near; i += 1
+            out.append((kind, sum(pts[j][0] for j in grp) / len(grp), sum(pts[j][1] for j in grp) / len(grp), len(grp)))
+    return out
+
+def ex_starts(m):
+    """Each Town Centre as (x, y, colour index, label) in tiles, yours first when it is known."""
+    me, out = m.get('me'), []
+    tcs = [o for o in m['objs'] if o[0] == 'tc']
+    for i, o in enumerate(tcs):
+        owner = o[4] if len(o) > 4 else i + 1
+        if me is not None and owner == me: label = 'You'
+        elif me is not None and len(tcs) == 2: label = 'Them'
+        else: label = 'P%d' % owner
+        out.append((o[1] + 0.5, o[2] + 0.5, o[3], label))
+    out.sort(key=lambda t: t[3] != 'You')
+    return out
+
+def ex_start_summary(starts, lots):
+    """What sat in each start, nearest first: 'Sheep 4 at the TC, 2 at 19 tiles, 2 at 23'. One line per start."""
+    lines = []
+    for sx, sy, _p, label in starts:
+        mine = collections.defaultdict(list)
+        for kind, x, y, n in lots:
+            d = math.hypot(x - sx, y - sy)
+            if d > EX_AREA: continue
+            if min(math.hypot(x - ox, y - oy) for ox, oy, _q, _l in starts) < d - 0.01: continue   # someone else's
+            mine[kind].append((d, n))
+        bits = []
+        for kind in ('herd', 'boar', 'deer', 'berries', 'gold', 'stone', 'relic'):
+            if not mine[kind]: continue
+            near = collections.OrderedDict()                # lots the same distance out read as one: '2 at 18 tiles'
+            for d, n in sorted(mine[kind]):
+                key_ = 'by the TC' if d < 10 else 'at %d tiles' % round(d)
+                near[key_] = near.get(key_, 0) + n
+            parts = ['%d %s' % (n, w) for w, n in near.items()]
+            bits.append('%s: %s' % (EX_NAMES[kind][0], ', '.join(parts)))
+        if bits:
+            lines.append('%s.  %s' % ('Your start' if label == 'You' else 'Start ' + label[1:] if label[0] == 'P'
+                                      else 'Their start', '   \u00b7   '.join(bits)))
+    return lines
+
 def _ex_finish(img, m, colours=None):
-    """Scale the tiles up, put the resources and Town Centres on, then turn it to a diamond."""
+    """Scale the tiles up, put the resources and Town Centres on, then turn it to a diamond.
+    The picture carries its markers in .info: the view draws them on top at a size you can always read."""
     from PIL import Image, ImageDraw
     G = m['G']
-    px = max(3, 960 // G)
+    px = max(4, 1600 // G)
     img = img.resize((G * px, G * px), Image.NEAREST)
     d = ImageDraw.Draw(img)
     pcols = colours or ['#0000ff', '#fe0000', '#00ff00', '#ffff01', '#00ffe1', '#ff00ff', '#434343', '#ff8201']
-    for kind, x, y, p in m['objs']:
+    for o in m['objs']:
+        kind, x, y, p = o[:4]
         X, Y = x * px, y * px
         if kind == 'tc':
             d.rectangle([X - 2 * px, Y - 2 * px, X + 2 * px - 1, Y + 2 * px - 1], fill=pcols[p % len(pcols)],
@@ -1859,8 +1960,21 @@ def _ex_finish(img, m, colours=None):
                         fill=EX_OBJ_COLOUR['relic'], outline=(20, 20, 20), width=max(1, px // 4))
         else:
             d.rectangle([X, Y, X + px - 1, Y + px - 1], fill=EX_OBJ_COLOUR.get(kind, (255, 255, 255)))
+    S = G * px
     img = img.rotate(45, resample=Image.BICUBIC, expand=True, fillcolor=EX_BG)
-    return img.resize((img.width, max(1, img.height // 2)), Image.LANCZOS)
+    W, H = img.size
+    img = img.resize((W, max(1, H // 2)), Image.LANCZOS)
+    k = math.cos(math.pi / 4); sy = img.height / float(H)
+    def at(x, y):                                               # a tile spot to where it sits in the picture
+        du, dv = x * px - S / 2.0, y * px - S / 2.0
+        return W / 2.0 + (du + dv) * k, (H / 2.0 + (dv - du) * k) * sy
+    lots = ex_lots(m)
+    starts = ex_starts(m)
+    img.info['lots'] = [(kind,) + at(x, y) + (n,) for kind, x, y, n in lots]
+    img.info['starts'] = [at(x, y) + (p, label) for x, y, p, label in starts]
+    img.info['ring'] = (EX_AREA * px, EX_AREA * px * sy)        # how far a start reaches, across and down
+    img.info['summary'] = ex_start_summary(starts, lots)
+    return img
 
 # ---------------------------------------------------------------- exact example: a real map from one of your past games
 # The game's own map maker cannot be copied, so for an exact map Wingman borrows one the game really made:
@@ -1977,9 +2091,10 @@ def raw_map(path):
     return dict(map=dict(dimension=G, tiles=tiles), lobby={},
                 players=[dict(number=k, objects=v) for k, v in sorted(players.items())])
 
-def exact_map(path, need_seed=False):
+def exact_map(path, need_seed=False, me_profile=None):
     """A past game's map exactly as the game made it: terrain, height, resources and start spots.
-    need_seed: only when its seed can be read too (the loading screen checks that against this game's)."""
+    need_seed: only when its seed can be read too (the loading screen checks that against this game's).
+    me_profile: your profile id, to mark which start was yours."""
     from mgz.reference import get_dataset
     from mgz.util import Version
     d = None if need_seed else raw_map(path)
@@ -2008,6 +2123,14 @@ def exact_map(path, need_seed=False):
         nm = str((tset.get(str(tl[0])) or {}).get('name', '')).upper().replace(' ', '_')
         if any(w in nm for w in EX_TERRAIN[0][0]): forest.add(c)
     objs = []
+    colour_of, me = {}, None
+    try:
+        for pl in (read_lobby(path) or {}).get('players', []):
+            if 1 <= pl.get('number', 0) <= 8:
+                if 0 <= pl.get('colour', -1) <= 7: colour_of[pl['number']] = pl['colour']
+                if me_profile and pl.get('human') and pl.get('profile') == me_profile: me = pl['number']
+    except Exception as e:
+        log('past game players: %r' % (e,))
     for pl in d['players']:
         num_ = pl.get('number', 0)
         tc_done = False
@@ -2017,7 +2140,9 @@ def exact_map(path, need_seed=False):
             if not (0 <= x < G and 0 <= y < G): continue
             if num_ > 0:
                 if oid in EXACT_TC_IDS and not tc_done:
-                    tc_done = True; objs.append(('tc', x, y, max(0, num_ - 1)))
+                    tc_done = True; objs.append(('tc', x, y, colour_of.get(num_, max(0, num_ - 1)), num_))
+                elif oid in HERD_IDS:                           # the sheep you start with are already yours
+                    objs.append(('herd', x, y, None))
                 continue
             nm = oset.get(str(oid)) or ''
             nm = str(nm.get('name', '') if isinstance(nm, dict) else nm).upper()
@@ -2026,7 +2151,7 @@ def exact_map(path, need_seed=False):
             if kind is None or kind == 'tc': continue
             if kind == 'tree' and (y * G + x) in forest: continue    # trees in a forest are the forest
             objs.append((kind, x, y, None))
-    return dict(G=G, rgb=rgb, objs=objs, seed=(d.get('lobby') or {}).get('seed'))
+    return dict(G=G, rgb=rgb, objs=objs, seed=(d.get('lobby') or {}).get('seed'), me=me)
 
 # ---------------------------------------------------------------- text
 def clean(t):
@@ -9835,7 +9960,10 @@ def main():
             for _ in range(len(lst)):
                 p_, t_ = lst[past['next'] % len(lst)]; past['next'] += 1
                 try:
-                    m = exact_map(p_, loading)
+                    if 'me' not in past:
+                        try: past['me'] = my_profile()
+                        except Exception: past['me'] = None
+                    m = exact_map(p_, loading, past['me'])
                     if not m or (loading and (m.get('seed') is None or m['seed'] == past['seed'])): continue
                     when = time.strftime('%d %b %Y', time.localtime(t_)).lstrip('0')
                     more = (' %d of your past games on it: New example shows another.' % len(lst)) if len(lst) > 1 else ''
@@ -9880,17 +10008,25 @@ def main():
         """The pan and zoom map with its caption and key. Returns show((picture, caption))."""
         from PIL import Image, ImageTk
         view = {'img': None, 'z': 1.0, 'cx': 0.0, 'cy': 0.0, 'drag': None, 'busy': False, 'photo': None}
+        from PIL import ImageDraw
         cap = tk.Label(parent, text='Drawing the map...', fg=MUT, bg=INK, font=F_SMALL, anchor='w', justify='left',
                        wraplength=max(200, wrap))
         cap.pack(fill='x')
+        summ = tk.Label(parent, text='', fg=TXT, bg=INK, font=F_SMALL, anchor='w', justify='left',
+                        wraplength=max(200, wrap))
+        summ.pack(fill='x', pady=(4, 0))
         foot = tk.Frame(parent, bg=INK); foot.pack(side='bottom', fill='x', pady=(6, 0))
+        keys = []
         for k_, label_ in EX_LEGEND:
-            sw = tk.Frame(foot, bg='#%02x%02x%02x' % EX_OBJ_COLOUR[k_], width=8, height=8,
-                          highlightthickness=1, highlightbackground=BORDER)
-            sw.pack(side='left', padx=(0, 4)); sw.pack_propagate(False)
-            tk.Label(foot, text=label_, fg=MUT, bg=INK, font=F_TINY).pack(side='left', padx=(0, 9))
+            try:
+                ic = ImageTk.PhotoImage(ex_legend_icon(k_)); keys.append(ic)
+                tk.Label(foot, image=ic, bg=INK, bd=0).pack(side='left', padx=(0, 3))
+            except Exception: pass
+            tk.Label(foot, text=label_, fg=MUT, bg=INK, font=F_TINY).pack(side='left', padx=(0, 8))
+        foot.keys = keys
         zl = tk.Label(foot, text='', fg=FAINT, bg=INK, font=F_TINY)
         zl.pack(side='right')
+        jump = tk.Frame(parent, bg=INK); jump.pack(side='bottom', fill='x', pady=(6, 0))
         cv = tk.Canvas(parent, bg=INK, highlightthickness=0, bd=0, cursor='fleur')
         cv.pack(fill='both', expand=True, pady=(6, 0))
         item = cv.create_image(0, 0, anchor='nw')
@@ -9915,6 +10051,7 @@ def main():
                 rs = Image.NEAREST if sc >= 1.6 else Image.BILINEAR
                 try: out = view['img'].transform((cw, ch), Image.EXTENT, box, rs, fillcolor=EX_BG)
                 except TypeError: out = view['img'].transform((cw, ch), Image.EXTENT, box, rs)
+                marks(out, box, sc)
                 view['photo'] = ImageTk.PhotoImage(out)
                 cv.itemconfig(item, image=view['photo'])
                 if view['z'] > 1.01: zl.config(text='zoom %.1fx' % view['z'])
@@ -9923,11 +10060,57 @@ def main():
             except Exception as e:
                 log('example map draw: %r' % (e,))
 
+        pcols = None
+        def marks(out, box, sc):
+            """Each start's area and label, then every lot of resources as a marker with its count,
+            drawn at a size you can read however far you zoom in or out."""
+            nonlocal pcols
+            info = view['img'].info
+            if pcols is None:
+                try: pcols = game_colours()[0]
+                except Exception: pcols = ['#0000ff', '#fe0000', '#00ff00', '#ffff01', '#00ffe1', '#ff00ff', '#434343', '#ff8201']
+            d = ImageDraw.Draw(out)
+            W_, H_ = out.size
+            scr = lambda X, Y: ((X - box[0]) * sc, (Y - box[1]) * sc)
+            z = view['z']
+            rx, ry = info.get('ring', (0, 0))
+            for X, Y, p, label in info.get('starts', []):
+                x, y = scr(X, Y)
+                col = pcols[p % len(pcols)] if isinstance(p, int) else '#ffffff'
+                d.ellipse([x - rx * sc, y - ry * sc, x + rx * sc, y + ry * sc], outline=col, width=2 if label == 'You' else 1)
+            r = 5 if z < 1.5 else 6 if z < 3 else 8
+            f = ex_font(11 if z < 3 else 13)
+            for kind, X, Y, n in info.get('lots', []):
+                x, y = scr(X, Y)
+                if not (-20 < x < W_ + 20 and -20 < y < H_ + 20): continue
+                if kind == 'fish' and z < 2:                      # the sea is full of them: a dot until you zoom in
+                    ex_icon(d, kind, x, y, 2); continue
+                ex_icon(d, kind, x, y, r)
+                if n > 1:
+                    try: d.text((x + r + 2, y - r - 3), str(n), fill=(255, 255, 255), font=f, stroke_width=2, stroke_fill=(0, 0, 0))
+                    except TypeError: d.text((x + r + 2, y - r - 3), str(n), fill=(255, 255, 255), font=f)
+            ft = ex_font(13)
+            for X, Y, p, label in info.get('starts', []):
+                x, y = scr(X, Y)
+                col = pcols[p % len(pcols)] if isinstance(p, int) else '#ffffff'
+                tw = int(d.textlength(label, font=ft)) if hasattr(d, 'textlength') else 8 * len(label)
+                d.rectangle([x - tw / 2 - 5, y - 26, x + tw / 2 + 5, y - 9], fill=col, outline=(255, 255, 255))
+                try: d.text((x - tw / 2, y - 26), label, fill=(255, 255, 255), font=ft, stroke_width=2, stroke_fill=(0, 0, 0))
+                except TypeError: d.text((x - tw / 2, y - 26), label, fill=(255, 255, 255), font=ft)
+
         def later():
             if not view['busy']:
                 view['busy'] = True
                 try: cv.after(15, draw)
                 except tk.TclError: view['busy'] = False
+
+        def go_start(i):
+            """Zoom in on a start, so you can see what sat around it."""
+            st_ = (view['img'].info.get('starts') or []) if view['img'] is not None else []
+            if not st_: return
+            X, Y = st_[i % len(st_)][:2]
+            view['z'] = 3.0; view['cx'], view['cy'] = X, Y
+            later()
 
         def reset(_e=None):
             if view['img'] is None: return
@@ -9962,7 +10145,16 @@ def main():
 
         def show(got):
             view['img'] = got[0]
-            try: cap.config(text=got[1] + ' Drag to look around, scroll to zoom, double click to reset.')
+            info = got[0].info
+            try:
+                cap.config(text=got[1] + ' Drag to look around, scroll to zoom, double click to reset.')
+                summ.config(text='\n'.join(info.get('summary') or []))
+                for w_ in jump.winfo_children(): w_.destroy()
+                tk.Label(jump, text='Zoom to', fg=FAINT, bg=INK, font=F_TINY).pack(side='left', padx=(0, 6))
+                for i_, st_ in enumerate(info.get('starts') or []):
+                    lab = 'Your start' if st_[3] == 'You' else 'Their start' if st_[3] == 'Them' else 'Start ' + st_[3][1:]
+                    ex_btn(jump, lab, lambda i_=i_: go_start(i_)).pack(side='left', padx=(0, 6))
+                ex_btn(jump, 'Whole map', reset).pack(side='left')
             except tk.TclError: return
             reset()
         def waiting(text='Drawing the map...'):
