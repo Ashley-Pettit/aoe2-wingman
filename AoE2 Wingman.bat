@@ -12,7 +12,7 @@
 # Opponent openings: looks up your opponent's recent public games and reads how they opened in each.
 import os, sys, re, json, glob, time, zlib, struct, collections, threading, difflib, tempfile, io, shutil, math
 
-VERSION = 'v218'
+VERSION = 'v219'
 FROZEN = bool(getattr(sys, 'frozen', False))   # the Wingman.exe build: everything bundled, no pip, no .bat
 
 def clean_env():
@@ -2606,7 +2606,7 @@ def sketch_things(m, art):
 # game's replay viewer opens). Every tile, hill, tree line, gold and stone is exactly as the game laid it out.
 # Never the game you are loading: that recording is skipped, and so is any past game whose ground is the same as
 # this one's (a lobby with a fixed seed would otherwise show you this very map).
-EXACT_LOBBY = {}                 # recording path -> (modified, lobby settings): read once
+EXACT_LOBBY = {}                 # recording path -> (modified, (map, picked, size, players)): read once
 EXACT_TC_IDS = {109, 71, 141, 142}   # the Town Centre (its other parts, 618-620, are left out)
 
 MGZ_LOCK = threading.Lock()
@@ -2666,9 +2666,10 @@ def past_games_on(resolved, size, skip):
         if not got or got[0] != t:
             try: lob = read_lobby(p)
             except Exception: lob = None
-            got = EXACT_LOBBY[p] = (t, lob and (lob['resolved'], lob['selected'], lob.get('size')))
+            got = EXACT_LOBBY[p] = (t, lob and (lob['resolved'], lob['selected'], lob.get('size'),
+                                                len(lob.get('players') or [])))
         if not got[1]: continue
-        res, sel, sz = got[1]
+        res, sel, sz = got[1][:3]
         if res not in resolved: continue
         (same if (not size or sz == size) else other).append((p, t))
     return same + other
@@ -10613,9 +10614,10 @@ def main():
                         past['list'] = []; return None
                 import random
                 lst = past_games_on(ids, size, cur)
-                if not loading:                   # the size you picked, if you have played it at that size
+                if not loading:                   # only games with as many players as the 1v1/2v2/3v3/4v4 you picked:
+                    # no falling back to any game on the map, or every button showed your 4v4s. None: a sketch instead
                     lst = [g_ for g_ in lst if (EXACT_LOBBY.get(g_[0]) or (0, None))[1]
-                           and EXACT_LOBBY[g_[0]][1][2] == size] or lst
+                           and EXACT_LOBBY[g_[0]][1][3:4] == (nplayers,)]
                 lst = lst[:40]
                 random.shuffle(lst)
                 past['list'] = lst
@@ -10651,7 +10653,7 @@ def main():
                                'A sketch of %s from the map script with a fresh random seed.%s'
                                % (mname, ' Your real map will be different.' if loading else
                                   ' None of your past games on it could be read.' if past['list'] else
-                                  ' You have no past game on this map yet to show it exactly.'))
+                                  ' You have no past %dv%d on this map yet to show it exactly.' % (nplayers // 2, nplayers // 2)))
                 except Exception as e:
                     log('example map failed: %r' % (e,))
             return got
