@@ -12,7 +12,7 @@
 # Opponent openings: looks up your opponent's recent public games and reads how they opened in each.
 import os, sys, re, json, glob, time, zlib, struct, collections, threading, difflib, tempfile, io, shutil, math
 
-VERSION = 'v216'
+VERSION = 'v218'
 FROZEN = bool(getattr(sys, 'frozen', False))   # the Wingman.exe build: everything bundled, no pip, no .bat
 
 def clean_env():
@@ -2067,11 +2067,7 @@ def ex_marks(out, info, box, sc, z, pcols, off=(), card=None):
     scr = lambda X, Y: ((X - box[0]) * sc, (Y - box[1]) * sc)
     rx, ry = info.get('ring', (0, 0))
     col_of = lambda p: pcols[p % len(pcols)] if isinstance(p, int) else '#ffffff'
-    for X, Y, p, label in info.get('starts', []):
-        x, y = scr(X, Y)
-        a, b = rx * sc, ry * sc
-        for w, c in ((4, (0, 0, 0)), (2, col_of(p))):           # dashes, dark under bright, so they show on any ground
-            for i in range(0, 360, 8): d.arc([x - a, y - b, x + a, y + b], i, i + 5, fill=c, width=w)
+    # no ring round each start: Ash asked for it off the preview map (v217)
     tile = rx * sc / EX_AREA                                    # how big a tile is on the screen: room for the labels
     px = 12 if tile < 6.8 else 16 if tile < 18 else 19 if tile < 40 else 23
     f = ex_font(min(18, max(11, px - 2)))
@@ -10588,7 +10584,7 @@ def main():
         boxes.clear()
 
     # ------------------------------------------------ example maps to free look around: loading screen and ranked queue
-    ex = {'win': None, 'key': None, 'gen': 0}
+    ex = {'win': None, 'key': None, 'gen': 0, 'shut': False}   # shut: you closed it, so not again this load
     pq = {'win': None, 'view': None, 'gen': 0, 'sel': None, 'srcs': {}, 'btns': {}}
 
     def ex_btn(parent, text, cmd, bg=INK, fg=GOLDC):
@@ -10885,9 +10881,17 @@ def main():
             try: w_.destroy()
             except tk.TclError: pass
 
+    def close_example():
+        """You pressed Close: it stays shut until this loading screen is over, then shows again next game."""
+        ex['shut'] = True; log('example map: closed, not again this load'); hide_example()
+
+    def loading_over():
+        hide_boxes(); hide_example(); ex['shut'] = False
+
     def show_example(geo, key_, mname, script, size, nplayers, resolved=None, cur=None, small=None):
         """A free look map for the loading screen: an exact past game on this map, or a sketch (see example_source).
         small: the smaller spot for it, when geo is the big one."""
+        if ex['shut']: return                                      # you closed it on this loading screen
         if ex['key'] == key_ and ex['win'] is not None: return      # already up for this game
         hide_example()
         ex['key'] = key_
@@ -10897,7 +10901,7 @@ def main():
         ui = {}
 
         def build(got):
-            if not loadw.showing: return
+            if not loadw.showing or ex['shut']: return
             old, ex['win'] = ex.get('win'), None
             if old is not None:
                 try: old.destroy()
@@ -10909,7 +10913,7 @@ def main():
             tk.Label(band, text=mname, fg=GOLDC, bg=PANEL, font=(DISPLAY, 15, 'bold')).pack(side='left')
             tk.Label(band, text='EXAMPLE, NOT YOUR GAME', fg=INK, bg=REDC, font=F_TINY, padx=7,
                      pady=2).pack(side='left', padx=(10, 0))
-            ex_btn(band, 'Close', hide_example, PANEL).pack(side='right')
+            ex_btn(band, 'Close', close_example, PANEL).pack(side='right')
             if small is not None:
                 ex_btn(band, 'Smaller' if big else 'Bigger', lambda: (keep_setting(map_big=not big), build(ui['got'])),
                        PANEL).pack(side='right', padx=(0, 6))
@@ -11549,7 +11553,7 @@ def main():
             state.config(text='WAITING', fg=MUT)           # or the tag goes on saying IN GAME at the menu
             rec_line.config(text=''); rec_line.grid_remove(); show_footer(True)
             stats_btn.grid()
-            show_opponents([]); hide_boxes(); hide_example()
+            show_opponents([]); hide_boxes(); hide_example(); ex['shut'] = False
             try: an_finish()
             except Exception as e_: log('post game: %r' % (e_,))
         root.after(0, go)
@@ -11561,7 +11565,7 @@ def main():
             time.sleep(0.05)
         return True
 
-    loadw = LoadWatcher(strings, show_boxes, lambda: root.after(0, lambda: (hide_boxes(), hide_example())), game_over,
+    loadw = LoadWatcher(strings, show_boxes, lambda: root.after(0, loading_over), game_over,
                         lambda: st.get('last') is not None)
     loadw.needs_text = boxes_pending
     loadw.still_running = lambda: bool(st.get('last')) and recording_growing(st['last'])
