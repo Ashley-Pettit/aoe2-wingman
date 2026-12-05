@@ -12,7 +12,7 @@
 # Opponent openings: looks up your opponent's recent public games and reads how they opened in each.
 import os, sys, re, json, glob, time, zlib, struct, collections, threading, difflib, tempfile, io, shutil, math
 
-VERSION = 'v219'
+VERSION = 'v220'
 FROZEN = bool(getattr(sys, 'frozen', False))   # the Wingman.exe build: everything bundled, no pip, no .bat
 
 def clean_env():
@@ -10585,7 +10585,7 @@ def main():
         boxes.clear()
 
     # ------------------------------------------------ example maps to free look around: loading screen and ranked queue
-    ex = {'win': None, 'key': None, 'gen': 0, 'shut': False}   # shut: you closed it, so not again this load
+    ex = {'win': None, 'key': None, 'gen': 0, 'open': False}   # open: you pressed for it on this loading screen
     pq = {'win': None, 'view': None, 'gen': 0, 'sel': None, 'srcs': {}, 'btns': {}}
 
     def ex_btn(parent, text, cmd, bg=INK, fg=GOLDC):
@@ -10883,17 +10883,13 @@ def main():
             try: w_.destroy()
             except tk.TclError: pass
 
-    def close_example():
-        """You pressed Close: it stays shut until this loading screen is over, then shows again next game."""
-        ex['shut'] = True; log('example map: closed, not again this load'); hide_example()
-
     def loading_over():
-        hide_boxes(); hide_example(); ex['shut'] = False
+        hide_boxes(); hide_example(); ex['open'] = False
 
     def show_example(geo, key_, mname, script, size, nplayers, resolved=None, cur=None, small=None):
         """A free look map for the loading screen: an exact past game on this map, or a sketch (see example_source).
+        Only a small button comes up by itself: the map waits until you press it, and Close goes back to the button.
         small: the smaller spot for it, when geo is the big one."""
-        if ex['shut']: return                                      # you closed it on this loading screen
         if ex['key'] == key_ and ex['win'] is not None: return      # already up for this game
         hide_example()
         ex['key'] = key_
@@ -10902,8 +10898,23 @@ def main():
         alive = lambda: gen == ex['gen']
         ui = {}
 
+        def button():
+            """All that shows until you ask for the map. It does not name the map: the loading screen is read for that."""
+            tip_ = tk.Toplevel(root); tip_.overrideredirect(True); tip_.attributes('-topmost', True); tip_.configure(bg=GOLDC)
+            lb = ex_btn(tip_, 'Look around an example', lambda: None); lb.pack(padx=1, pady=1)
+            def press(_e=None):
+                if ex['open'] or not alive(): return
+                ex['open'] = True; lb.config(text='Drawing the map...'); run_off(nxt, build, alive)
+            lb.bind('<Button-1>', press)
+            tip_.geometry('+%d+%d' % geo[:2])
+            ex['win'] = tip_
+
+        def close_example():
+            ex['open'] = False; hide_example()
+            if loadw.showing: show_example(geo, key_, mname, script, size, nplayers, resolved, cur, small)
+
         def build(got):
-            if not loadw.showing or ex['shut']: return
+            if not loadw.showing or not ex['open']: return
             old, ex['win'] = ex.get('win'), None
             if old is not None:
                 try: old.destroy()
@@ -10926,7 +10937,8 @@ def main():
             ex['win'] = win
             another(got)
 
-        run_off(nxt, build, alive)
+        button()
+        if ex['open']: run_off(nxt, build, alive)               # the game was read again while you had it open
 
     # ---- the ranked screen one: a list of the pool in the empty margin, and a map to look around when you pick one
     pool_names = {}                                     # squashed name -> (name, {map ids})
@@ -11024,7 +11036,7 @@ def main():
             except tk.TclError: pass
 
     def hide_pool():
-        close_pool_map(); close_pool_list()
+        close_pool_map(); close_pool_list(); pq['fold'] = True
 
     def show_pool(found, rect):
         """The list: every map on the ranked screen, with your record on it. Sits in the empty margin right of
@@ -11063,11 +11075,11 @@ def main():
             arrow.config(text='▾' if closed else '▴')
             if closed: rows.pack_forget()
             else: rows.pack(fill='x', pady=(5, 0))
-        pq['fold'] = bool(load_settings().get('pool_fold', False)); fold(pq['fold'])
+        fold(pq.setdefault('fold', True))                      # just the heading, until you press it
         at = drag_by((head_, tl, arrow), win, 'pool_list_pos')
         def clicked(e):
             if at.get('moved'): return
-            pq['fold'] = not pq['fold']; fold(pq['fold']); keep_setting(pool_fold=pq['fold'])
+            pq['fold'] = not pq['fold']; fold(pq['fold'])
             if pq['fold']: close_pool_map()
         for x_ in (head_, tl, arrow): x_.bind('<ButtonRelease-1>', clicked, add='+')
 
@@ -11555,7 +11567,7 @@ def main():
             state.config(text='WAITING', fg=MUT)           # or the tag goes on saying IN GAME at the menu
             rec_line.config(text=''); rec_line.grid_remove(); show_footer(True)
             stats_btn.grid()
-            show_opponents([]); hide_boxes(); hide_example(); ex['shut'] = False
+            show_opponents([]); hide_boxes(); hide_example(); ex['open'] = False
             try: an_finish()
             except Exception as e_: log('post game: %r' % (e_,))
         root.after(0, go)
@@ -12623,10 +12635,10 @@ def main():
 
         Check(outer, text="Show your opponent's civ while the game loads", variable=cp_on).pack(fill='x')
         ex_on = tk.BooleanVar(value=cfg.get('example_map_loading', True))
-        Check(outer, text='Show an example map to look around while the game loads (not your game)',
+        Check(outer, text='Show a button for an example map while the game loads (not your game)',
               variable=ex_on).pack(fill='x')
         pool_on = tk.BooleanVar(value=cfg.get('example_map_queue', True))
-        Check(outer, text="List the maps on the ranked screen so I can look around them, before and while I queue",
+        Check(outer, text="Show an Explore maps button on the ranked screen, to look around the maps",
               variable=pool_on).pack(fill='x')
 
         fg_on = tk.BooleanVar(value=cfg.get('focus_game', True))
