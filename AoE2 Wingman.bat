@@ -12,7 +12,7 @@
 # Opponent openings: looks up your opponent's recent public games and reads how they opened in each.
 import os, sys, re, json, glob, time, zlib, struct, collections, threading, difflib, tempfile, io, shutil, math
 
-VERSION = 'v221'
+VERSION = 'v222'
 FROZEN = bool(getattr(sys, 'frozen', False))   # the Wingman.exe build: everything bundled, no pip, no .bat
 
 def clean_env():
@@ -7864,8 +7864,12 @@ class PoolWatcher(threading.Thread):
             return
         if got == 'away' and self.ready: self.drop(); return
         if got == 'away' or len(got) < 3:
+            # once up it takes about six looks in a row without the ranked screen to go: one bad read (the screen
+            # changing after Find Match, the mouse over a plate, another window for a moment) no longer makes it blink
             self.misses += 1
-            if self.misses >= 2: self.drop()
+            if self.misses >= (6 if self.up else 2):
+                if self.up: log('map pool gone from the screen')
+                self.drop()
             return
         self.misses = 0
         names = tuple(n for n, _ in got)
@@ -11054,7 +11058,8 @@ def main():
         pq['rect'], pq['found'] = tuple(v * sc for v in rect[:4]), dict(found)
         pq['pool'] = (found, rect)
         if pq.get('sel') and pq['sel'] not in pq['found']: close_pool_map()     # another tab's maps now
-        try: maps_btn.grid()
+        try:
+            if not pq.get('dodge'): maps_btn.grid()
         except tk.TclError: pass
         if pq.get('listed'): pool_list(found, rect)
 
@@ -11069,6 +11074,8 @@ def main():
     def pool_ready():
         """A match was found: the map moves left, off the middle where I'm Ready is, and stays until that is over."""
         pq['dodge'] = True
+        try: maps_btn.grid_remove()                                # the game is about to start: no button
+        except tk.TclError: pass
         n_ = pq.get('sel')
         if n_ and pq.get('view') is not None: close_pool_map(); look_round(n_)
 
