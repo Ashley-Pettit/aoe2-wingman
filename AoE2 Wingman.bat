@@ -12,7 +12,7 @@
 # Opponent openings: looks up your opponent's recent public games and reads how they opened in each.
 import os, sys, re, json, glob, time, zlib, struct, collections, threading, difflib, tempfile, io, shutil, math
 
-VERSION = 'v220'
+VERSION = 'v221'
 FROZEN = bool(getattr(sys, 'frozen', False))   # the Wingman.exe build: everything bundled, no pip, no .bat
 
 def clean_env():
@@ -7819,9 +7819,10 @@ class PoolWatcher(threading.Thread):
         self.up, self.shown, self.misses, self.last, self.same = False, None, 0, None, 0
         self.pause = False
         self.aside = lambda on: None                        # moves Wingman's own windows out of the way of a look
+        self.ready, self.on_ready = False, lambda: None     # a match was found: the I'm Ready countdown is on
 
     def drop(self):
-        self.last, self.same, self.misses = None, 0, 0
+        self.last, self.same, self.misses, self.ready = None, 0, 0, False
         if self.up:
             self.up, self.shown = False, None; self.hide()
 
@@ -7857,7 +7858,11 @@ class PoolWatcher(threading.Thread):
 
     def step(self, got, rect):
         """Act on one look. A pool has to read the same twice running before it goes up or replaces another."""
-        if got == 'popped': self.drop(); return
+        if got == 'popped':                                 # stays up while you press I'm Ready, goes once that is over
+            self.misses = 0
+            if self.up and not self.ready: self.ready = True; self.on_ready()
+            return
+        if got == 'away' and self.ready: self.drop(); return
         if got == 'away' or len(got) < 3:
             self.misses += 1
             if self.misses >= 2: self.drop()
@@ -9608,6 +9613,9 @@ def main():
     # footer: the one action, with the hint that only appears while the mouse is over the overlay
     footsep = Rule(frame)
     footsep.grid(row=7, column=0, columnspan=4, sticky='we', pady=(9, 0))
+    # the ranked screen's maps: a button that is only there while that screen is up
+    maps_btn = flat_button(frame, 'Explore maps', lambda: explore_toggle())
+    maps_btn.grid(row=10, column=0, columnspan=4, sticky='we', pady=(6, 0)); maps_btn.grid_remove()
     host_row = tk.Frame(frame, bg=BG)
     host_row.grid(row=8, column=0, columnspan=4, sticky='we', pady=(7, 0))
     host_row.columnconfigure(1, weight=1)
@@ -11036,9 +11044,35 @@ def main():
             except tk.TclError: pass
 
     def hide_pool():
-        close_pool_map(); close_pool_list(); pq['fold'] = True
+        close_pool_map(); close_pool_list(); pq['listed'] = pq['dodge'] = False; pq['found'] = None
+        try: maps_btn.grid_remove(); maps_btn.config(text='Explore maps')
+        except tk.TclError: pass
 
     def show_pool(found, rect):
+        """The ranked screen is up: the Explore maps button on Wingman's panel, and the list if you have it open."""
+        sc = root.winfo_screenwidth() / float(rect[4] or root.winfo_screenwidth())     # real pixels to Tk's
+        pq['rect'], pq['found'] = tuple(v * sc for v in rect[:4]), dict(found)
+        pq['pool'] = (found, rect)
+        if pq.get('sel') and pq['sel'] not in pq['found']: close_pool_map()     # another tab's maps now
+        try: maps_btn.grid()
+        except tk.TclError: pass
+        if pq.get('listed'): pool_list(found, rect)
+
+    def explore_toggle():
+        if pq.get('listed'):
+            pq['listed'] = False; close_pool_map(); close_pool_list()
+        elif pq.get('pool'):
+            pq['listed'] = True; pool_list(*pq['pool'])
+        try: maps_btn.config(text='Hide maps' if pq.get('listed') else 'Explore maps')
+        except tk.TclError: pass
+
+    def pool_ready():
+        """A match was found: the map moves left, off the middle where I'm Ready is, and stays until that is over."""
+        pq['dodge'] = True
+        n_ = pq.get('sel')
+        if n_ and pq.get('view') is not None: close_pool_map(); look_round(n_)
+
+    def pool_list(found, rect):
         """The list: every map on the ranked screen, with your record on it. Sits in the empty margin right of
         the game's own panels, so the maps, the ban boxes and Find Match all stay clear."""
         close_pool_list()
@@ -11046,7 +11080,6 @@ def main():
         gx, gy, gw, gh = (v * sc for v in rect[:4])
         s = gh / 1080.0
         pq['rect'], pq['found'] = (gx, gy, gw, gh), dict(found)
-        if pq.get('sel') and pq['sel'] not in pq['found']: close_pool_map()     # another tab's maps now
         win = tk.Toplevel(root); win.overrideredirect(True); win.attributes('-topmost', True)
         win.configure(bg=GOLDC)
         pq['win'] = win
@@ -11071,17 +11104,9 @@ def main():
         tk.Label(rows, text='Click a map to look around it', fg=FAINT, bg=INK, font=F_TINY, anchor='w', padx=7
                  ).pack(fill='x', pady=(4, 0))
 
-        def fold(closed):
-            arrow.config(text='▾' if closed else '▴')
-            if closed: rows.pack_forget()
-            else: rows.pack(fill='x', pady=(5, 0))
-        fold(pq.setdefault('fold', True))                      # just the heading, until you press it
+        arrow.config(text='✕'); rows.pack(fill='x', pady=(5, 0))
         at = drag_by((head_, tl, arrow), win, 'pool_list_pos')
-        def clicked(e):
-            if at.get('moved'): return
-            pq['fold'] = not pq['fold']; fold(pq['fold'])
-            if pq['fold']: close_pool_map()
-        for x_ in (head_, tl, arrow): x_.bind('<ButtonRelease-1>', clicked, add='+')
+        arrow.bind('<ButtonRelease-1>', lambda e: at.get('moved') or explore_toggle(), add='+')
 
         win.update_idletasks()
         saved = load_settings().get('pool_list_pos')
@@ -11101,9 +11126,11 @@ def main():
         players = pq.setdefault('players', int(load_settings().get('pool_players', 2)))
         if pq.get('view') is None:
             gx, gy, gw, gh = pq['rect']; s = gh / 1080.0
-            big = bool(load_settings().get('map_big', True)); pos_ = 'pool_big_pos' if big else 'pool_view_pos'
+            dodge = bool(pq.get('dodge'))                             # I'm Ready is up in the middle
+            big = bool(load_settings().get('map_big', True)) and not dodge
+            pos_ = 'pool_big_pos' if big else 'pool_view_pos'
             left = max(gx + 8, gx + gw / 2 - 945 * s)
-            geo = [int(left), int(gy + 110 * s), int(gx + gw / 2 - 60 * s - left), int(785 * s)]
+            geo = [int(left), int(gy + 110 * s), int(gx + gw / 2 - (330 if dodge else 60) * s - left), int(785 * s)]
             if big:
                 right = gx + gw - 8
                 try:                                                  # beside the list, unless you have put that elsewhere
@@ -11115,7 +11142,7 @@ def main():
                     if root.winfo_viewable() and foot_ < gy + gh * 0.16 and root.winfo_x() < right: top = max(top, foot_ + 4)
                 except tk.TclError: pass
                 geo = [int(gx + 8), int(top), int(right - gx - 8), int(gy + gh - 8 - top)]
-            saved = load_settings().get(pos_)
+            saved = None if dodge else load_settings().get(pos_)
             if saved and len(saved) == 2 and on_screen(*saved): geo[:2] = [int(v) for v in saved]
             win, inner = ex_frame(geo, 0.98)
             pq['view'] = win
@@ -11604,6 +11631,7 @@ def main():
                         lambda: loadw.showing or st.get('last') is not None or bool(st.get('hosting')),
                         lambda: load_settings().get('example_map_queue', True))
     poolw.aside = aside
+    poolw.on_ready = lambda: root.after(0, pool_ready)
     poolw.start()
 
     def _alive(w_):
