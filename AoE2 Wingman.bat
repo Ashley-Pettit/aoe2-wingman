@@ -12,7 +12,7 @@
 # Opponent openings: looks up your opponent's recent public games and reads how they opened in each.
 import os, sys, re, json, glob, time, zlib, struct, collections, threading, difflib, tempfile, io, shutil, math
 
-VERSION = 'v223'
+VERSION = 'v224'
 FROZEN = bool(getattr(sys, 'frozen', False))   # the Wingman.exe build: everything bundled, no pip, no .bat
 
 def clean_env():
@@ -2019,16 +2019,37 @@ def ex_start_rows(starts, lots):
         out.append(rows)
     return out
 
+EX_EACH = {'herd': 8, 'boar': 2}             # what every start gets: 4 sheep by the TC and 2 pairs further out, 2 boar
+
+def ex_extra(lots, starts):
+    """Which lots of sheep and boar are more than the usual start ones: the free ones to go and take. A start keeps
+    its nearest 8 sheep and 2 boar; anything past that, half way between two starts or out of every start, is extra."""
+    if not starts: return set()
+    extra, mine = set(), collections.defaultdict(list)
+    for i, (kind, x, y, n, _o) in enumerate(lots):
+        if kind not in EX_EACH: continue
+        d = sorted((math.hypot(x - s[0], y - s[1]), k) for k, s in enumerate(starts))
+        if d[0][0] > EX_AREA or len(d) > 1 and d[1][0] - d[0][0] < 4: extra.add(i); continue
+        mine[(d[0][1], kind)].append((d[0][0], i, n))
+    for (_k, kind), got in mine.items():
+        have = 0
+        for _d, i, n in sorted(got):
+            if have >= EX_EACH[kind]: extra.add(i)
+            have += n
+    return extra
+
 def ex_info(info, m, at, ring, size):
     """What the view writes on top of a picture: the lots, the starts and what is in each. at: a tile spot to its
     place in the picture."""
     lots, starts = ex_lots(m), ex_starts(m)
     info['lots'] = []
-    for kind, x, y, n, oid in lots:
+    info['extra'] = extra = ex_extra(lots, starts)
+    for i_, (kind, x, y, n, oid) in enumerate(lots):
         near = min(((math.hypot(x - s[0], y - s[1]), s[3]) for s in starts), default=None)
         away = '' if not near else 'by %s Town Centre' % ('your' if near[1] == 'You' else 'their' if near[1] == 'Them' else "%s's" % near[1]) \
             if near[0] < 10 else '%d tiles from %s Town Centre' % (round(near[0]), 'your' if near[1] == 'You' else
                                                                   'their' if near[1] == 'Them' else "%s's" % near[1])
+        if i_ in extra: away = 'Extra, more than a start gets. ' + away[0].upper() + away[1:]
         info['lots'].append((kind,) + tuple(at(x, y)) + (n, oid, away))
     info['starts'] = [tuple(at(x, y)) + (p, label) for x, y, p, label in starts]
     info['ring'] = ring                                         # how far a start reaches, across and down
@@ -2080,6 +2101,14 @@ def ex_marks(out, info, box, sc, z, pcols, off=(), card=None):
         ban.append((int(x - tw / 2) - 7, int(y - up) - 20, int(x + tw / 2) + 7, int(y - up), x, y, p, label))
         placed.append(ban[-1][:4])
         placed.append((x - 60 * sc - 8, y - 40 * sc - 6, x + 60 * sc + 8, y + 40 * sc + 6))
+    extra = info.get('extra') or ()
+    ring_ = max(7.0, min(60.0, 2.6 * tile))                     # a small circle round the extra sheep and boar
+    for i_, lot in enumerate(info.get('lots', [])):
+        if i_ not in extra or lot[0] in off: continue
+        x, y = scr(lot[1], lot[2])
+        if -80 < x < W_ + 80 and -80 < y < H_ + 80:
+            d.ellipse([x - ring_, y - ring_ * 0.75, x + ring_, y + ring_ * 0.75], outline=(0, 0, 0), width=4)
+            d.ellipse([x - ring_, y - ring_ * 0.75, x + ring_, y + ring_ * 0.75], outline=EX_EDGE[lot[0]], width=2)
     for lot in info.get('lots', []):
         kind, X, Y, n, oid, _away = lot
         if kind in off: continue
