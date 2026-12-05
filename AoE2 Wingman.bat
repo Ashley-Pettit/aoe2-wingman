@@ -12,7 +12,7 @@
 # Opponent openings: looks up your opponent's recent public games and reads how they opened in each.
 import os, sys, re, json, glob, time, zlib, struct, collections, threading, difflib, tempfile, io, shutil, math
 
-VERSION = 'v222'
+VERSION = 'v223'
 FROZEN = bool(getattr(sys, 'frozen', False))   # the Wingman.exe build: everything bundled, no pip, no .bat
 
 def clean_env():
@@ -9617,9 +9617,9 @@ def main():
     # footer: the one action, with the hint that only appears while the mouse is over the overlay
     footsep = Rule(frame)
     footsep.grid(row=7, column=0, columnspan=4, sticky='we', pady=(9, 0))
-    # the ranked screen's maps: a button that is only there while that screen is up
-    maps_btn = flat_button(frame, 'Explore maps', lambda: explore_toggle())
-    maps_btn.grid(row=10, column=0, columnspan=4, sticky='we', pady=(6, 0)); maps_btn.grid_remove()
+    # the ranked screen's maps, listed right here on the panel while that screen is up
+    maps_box = tk.Frame(frame, bg=INK, highlightthickness=1, highlightbackground=EDGE, padx=6, pady=5)
+    maps_box.grid(row=10, column=0, columnspan=4, sticky='we', pady=(6, 0)); maps_box.grid_remove()
     host_row = tk.Frame(frame, bg=BG)
     host_row.grid(row=8, column=0, columnspan=4, sticky='we', pady=(7, 0))
     host_row.columnconfigure(1, weight=1)
@@ -11029,7 +11029,9 @@ def main():
         for n_, bits in (pq.get('btns') or {}).items():
             on = n_ == pq.get('sel')
             for b_, fg_ in bits:
-                try: b_.config(bg=GOLDC if on else INK, fg=INK if on else fg_)
+                try:
+                    if fg_ is None: b_.config(bg=GOLDC if on else INK)
+                    else: b_.config(bg=GOLDC if on else INK, fg=INK if on else fg_)
                 except tk.TclError: pass
 
     def close_pool_map():
@@ -11048,82 +11050,60 @@ def main():
             except tk.TclError: pass
 
     def hide_pool():
-        close_pool_map(); close_pool_list(); pq['listed'] = pq['dodge'] = False; pq['found'] = None
-        try: maps_btn.grid_remove(); maps_btn.config(text='Explore maps')
+        close_pool_map(); close_pool_list(); pq['dodge'] = False; pq['found'] = None
+        try: maps_box.grid_remove()
         except tk.TclError: pass
 
+    def maps_fill(found):
+        """The ranked maps as a list on Wingman's own panel, with your record on each. Click one to look
+        around an example of it; click it again to close that."""
+        sig_ = tuple(nm for nm, _ids in found)
+        if pq.get('panel_sig') == sig_ and maps_box.winfo_children(): return
+        pq['panel_sig'] = sig_
+        bind_all(maps_box)
+        for x_ in list(st['actions']):
+            if str(x_).startswith(str(maps_box) + '.'): st['actions'].pop(x_, None)
+        for w_ in maps_box.winfo_children(): w_.destroy()
+        pq['btns'] = {}
+        hd = tk.Frame(maps_box, bg=INK); hd.pack(fill='x', pady=(0, 3)); bind_all(hd)
+        h1 = tk.Label(hd, text='RANKED MAPS', fg=BRONZE, bg=INK, font=(F_TINY[0], F_TINY[1], 'bold'), anchor='w', padx=3)
+        h1.pack(side='left'); bind_all(h1)
+        h2 = tk.Label(hd, text='click one to look around', fg=FAINT, bg=INK, font=F_TINY, anchor='e', padx=3)
+        h2.pack(side='right'); bind_all(h2)
+        for nm, _ids in found:
+            row = tk.Frame(maps_box, bg=INK, cursor='hand2'); row.pack(fill='x')
+            won = re.search(r'(\d+) won, (\d+) lost', record_on_map(nm) or '')
+            a_ = tk.Label(row, text=nm, fg=TXT, bg=INK, font=F_SMALL, anchor='w', padx=4, pady=2, cursor='hand2')
+            a_.pack(side='left', fill='x', expand=True)
+            b_ = tk.Label(row, text='%s-%s' % won.groups() if won else '', fg=MUT, bg=INK, font=F_SMALL, anchor='e',
+                          padx=4, pady=2, cursor='hand2')
+            b_.pack(side='right')
+            pq['btns'][nm] = [(a_, TXT), (b_, MUT), (row, None)]
+            pick = (lambda n_=nm: close_pool_map() if pq.get('sel') == n_ else look_round(n_))
+            for x_ in (row, a_, b_):
+                bind_all(x_); st['actions'][x_] = pick          # a click picks it; a drag still moves the panel
+                x_.bind('<Enter>', lambda e, n_=nm, l_=a_: pq.get('sel') != n_ and l_.config(fg=GOLDD))
+                x_.bind('<Leave>', lambda e: light_pool())
+        light_pool()
+
     def show_pool(found, rect):
-        """The ranked screen is up: the Explore maps button on Wingman's panel, and the list if you have it open."""
+        """The ranked screen is up: the maps listed on Wingman's panel."""
         sc = root.winfo_screenwidth() / float(rect[4] or root.winfo_screenwidth())     # real pixels to Tk's
         pq['rect'], pq['found'] = tuple(v * sc for v in rect[:4]), dict(found)
         pq['pool'] = (found, rect)
         if pq.get('sel') and pq['sel'] not in pq['found']: close_pool_map()     # another tab's maps now
         try:
-            if not pq.get('dodge'): maps_btn.grid()
-        except tk.TclError: pass
-        if pq.get('listed'): pool_list(found, rect)
-
-    def explore_toggle():
-        if pq.get('listed'):
-            pq['listed'] = False; close_pool_map(); close_pool_list()
-        elif pq.get('pool'):
-            pq['listed'] = True; pool_list(*pq['pool'])
-        try: maps_btn.config(text='Hide maps' if pq.get('listed') else 'Explore maps')
+            maps_fill(found)
+            if not pq.get('dodge') and not maps_box.winfo_manager(): maps_box.grid()
         except tk.TclError: pass
 
     def pool_ready():
         """A match was found: the map moves left, off the middle where I'm Ready is, and stays until that is over."""
         pq['dodge'] = True
-        try: maps_btn.grid_remove()                                # the game is about to start: no button
+        try: maps_box.grid_remove()                                # the game is about to start: no list
         except tk.TclError: pass
         n_ = pq.get('sel')
         if n_ and pq.get('view') is not None: close_pool_map(); look_round(n_)
-
-    def pool_list(found, rect):
-        """The list: every map on the ranked screen, with your record on it. Sits in the empty margin right of
-        the game's own panels, so the maps, the ban boxes and Find Match all stay clear."""
-        close_pool_list()
-        sc = root.winfo_screenwidth() / float(rect[4] or root.winfo_screenwidth())     # real pixels to Tk's
-        gx, gy, gw, gh = (v * sc for v in rect[:4])
-        s = gh / 1080.0
-        pq['rect'], pq['found'] = (gx, gy, gw, gh), dict(found)
-        win = tk.Toplevel(root); win.overrideredirect(True); win.attributes('-topmost', True)
-        win.configure(bg=GOLDC)
-        pq['win'] = win
-        shell = tk.Frame(win, bg=INK, padx=8, pady=7); shell.pack(fill='both', expand=True, padx=1, pady=1)
-        head_ = tk.Frame(shell, bg=INK, cursor='hand2'); head_.pack(fill='x')
-        arrow = tk.Label(head_, text='', fg=GOLDC, bg=INK, font=F_BODY, cursor='hand2'); arrow.pack(side='right', padx=(8, 0))
-        tl = tk.Label(head_, text='Explore maps', fg=GOLDC, bg=INK, font=F_HEAD, cursor='hand2'); tl.pack(side='left')
-        rows = tk.Frame(shell, bg=INK)
-        for nm, _ids in found:
-            row = tk.Frame(rows, bg=INK, cursor='hand2'); row.pack(fill='x', pady=1)
-            won = re.search(r'(\d+) won, (\d+) lost', record_on_map(nm) or '')
-            a_ = tk.Label(row, text=nm, fg=TXT, bg=INK, font=F_SMALL, anchor='w', padx=7, pady=3, cursor='hand2')
-            a_.pack(side='left', fill='x', expand=True)
-            b_ = tk.Label(row, text='%s-%s' % won.groups() if won else '', fg=MUT, bg=INK, font=F_SMALL, anchor='e',
-                          padx=7, pady=3, cursor='hand2')
-            b_.pack(side='right', fill='y')
-            pq['btns'][nm] = [(a_, TXT), (b_, MUT)]
-            for x_ in (row, a_, b_):
-                x_.bind('<Button-1>', lambda e, n_=nm: close_pool_map() if pq.get('sel') == n_ else look_round(n_))
-                x_.bind('<Enter>', lambda e, n_=nm, l_=a_: pq.get('sel') != n_ and l_.config(fg=GOLDD))
-                x_.bind('<Leave>', lambda e: light_pool())
-        tk.Label(rows, text='Click a map to look around it', fg=FAINT, bg=INK, font=F_TINY, anchor='w', padx=7
-                 ).pack(fill='x', pady=(4, 0))
-
-        arrow.config(text='✕'); rows.pack(fill='x', pady=(5, 0))
-        at = drag_by((head_, tl, arrow), win, 'pool_list_pos')
-        arrow.bind('<ButtonRelease-1>', lambda e: at.get('moved') or explore_toggle(), add='+')
-
-        win.update_idletasks()
-        saved = load_settings().get('pool_list_pos')
-        if saved and len(saved) == 2 and on_screen(*saved): lx, ly = saved
-        else:
-            lx, ly = gx + gw / 2 + 632 * s, gy + 150 * s
-            lx = min(lx, gx + gw - win.winfo_reqwidth() - 6)            # a squarer screen has a thinner margin
-        win.geometry('+%d+%d' % (lx, ly))
-        out_of_reads(win)
-        light_pool()
 
     def look_round(name, again=False):
         """The map you picked, over the whole ranked screen up to the list of maps. Smaller puts it over the left half
@@ -11176,6 +11156,8 @@ def main():
             out_of_reads(win)
             try: pq['win'].lift()
             except (tk.TclError, AttributeError): pass
+            try: root.lift()                                          # the list on the panel stays clickable
+            except tk.TclError: pass
         pq['sel'] = name; light_pool()
         pq['gen'] += 1
         gen = pq['gen']
@@ -12673,7 +12655,7 @@ def main():
         Check(outer, text='Show a button for an example map while the game loads (not your game)',
               variable=ex_on).pack(fill='x')
         pool_on = tk.BooleanVar(value=cfg.get('example_map_queue', True))
-        Check(outer, text="Show an Explore maps button on the ranked screen, to look around the maps",
+        Check(outer, text="List the ranked maps on Wingman's panel on the ranked screen, to look around them",
               variable=pool_on).pack(fill='x')
 
         fg_on = tk.BooleanVar(value=cfg.get('focus_game', True))
