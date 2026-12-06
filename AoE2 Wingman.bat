@@ -12,7 +12,7 @@
 # Opponent openings: looks up your opponent's recent public games and reads how they opened in each.
 import os, sys, re, json, glob, time, zlib, struct, collections, threading, difflib, tempfile, io, shutil, math
 
-VERSION = 'v224'
+VERSION = 'v225'
 FROZEN = bool(getattr(sys, 'frozen', False))   # the Wingman.exe build: everything bundled, no pip, no .bat
 
 def clean_env():
@@ -1703,12 +1703,17 @@ def _example_from(folder, path, size, players, seed):
                 allowed = {bt, tt}
                 if elev: ok = lambda c: terr[c] == bt and not hill[c] and not (avoid and near_player(c, avoid))
                 else: ok = lambda c: terr[c] == bt and not (avoid and near_player(c, avoid)) and spaced(c, k_, allowed)
+                misses = 0
                 for _ in range(clumps):
                     seed_c = None
                     for _t in range(60):
                         c = rng.randrange(N)
                         if ok(c): seed_c = c; break
-                    if seed_c is None: continue
+                    if seed_c is None:                         # scripts ask for 9999 clumps: stop once there is no room
+                        misses += 1
+                        if misses >= 3: break
+                        continue
+                    misses = 0
                     for c in blob([seed_c], per, ok):
                         if elev: hill[c] = 1
                         else: terr[c] = tt
@@ -2194,6 +2199,8 @@ ART_FOREST = [('PINE', 350), ('PALM DESERT', 351), ('LUSH BAMBOO', 1984), ('BAMB
               ('BIRCH', 1717), ('SPRUCE', 2731), ('PALM', 351), ('FOREST', 411)]
 ART_KIND_ID = {'gold': 66, 'stone': 102, 'berries': 59, 'herd': 594, 'deer': 65, 'boar': 48, 'relic': 285, 'fish': 456,
                'tree': 349}
+EX_LAND = (139, 140, 82)                      # every land terrain, forest floor included
+EX_SEA = (52, 104, 168)                       # every water: deep, shallow, river, swamp
 ART_STEP = 24                                 # how far up the screen one level of height lifts the ground, in the game's pixels
 ART_TEX = 10                                  # tiles one ground texture covers before it repeats
 
@@ -2491,12 +2498,8 @@ class MapScene:
         jv = wave((1.9, -3.1, 2.3, 0.20), (4.7, 5.9, 0.7, 0.13), (-9.1, 12.7, 1.4, 0.07))
         ui = np.clip((U[None, :] + ju).astype(np.int32), 0, G - 1); vi = np.clip((V[:, None] + jv).astype(np.int32), 0, G - 1)
         at = vi * G + ui
-        size = 128
-        while size < s * ART_TEX * 0.8 and size < 1024: size *= 2
-        stack = np.concatenate([self.art.texture(n, size, dark).ravel() for n, dark in self.texs])
-        tu = (U * size / ART_TEX).astype(np.int64) % size; tv = (V * size / ART_TEX).astype(np.int64) % size
-        px = stack[self.T.ravel()[at].astype(np.int64) * size * size + tv[:, None] * size + tu[None, :]]
-        rgb = np.stack([px & 255, px >> 8 & 255, px >> 16 & 255], 2).astype(np.float32)
+        # one colour for all land and one for all water (v225): quicker to paint, and the gold, trees and animals stand out
+        rgb = np.where(self.wet.ravel()[at][:, :, None], np.array(EX_SEA, np.float32), np.array(EX_LAND, np.float32))
         def over(a, how=Image.BICUBIC):                        # a value per tile, spread smoothly over this bit of ground
             n_ = a.shape[0] / float(G)
             return np.asarray(Image.fromarray(a.astype(np.float32)).resize((w, h), how,
