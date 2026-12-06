@@ -12,7 +12,7 @@
 # Opponent openings: looks up your opponent's recent public games and reads how they opened in each.
 import os, sys, re, json, glob, time, zlib, struct, collections, threading, difflib, tempfile, io, shutil, math
 
-VERSION = 'v225'
+VERSION = 'v226'
 FROZEN = bool(getattr(sys, 'frozen', False))   # the Wingman.exe build: everything bundled, no pip, no .bat
 
 def clean_env():
@@ -2145,7 +2145,7 @@ def ex_marks(out, info, box, sc, z, pcols, off=(), card=None):
     starts, rows = info.get('starts', []), info.get('rows', [])
     show = []
     if card is not None and card < len(starts): show = [card]
-    elif z <= 1.3: show = [0, 1] if len(starts) == 2 else [0] if starts and starts[0][3] == 'You' else []
+    elif z <= 1.3: show = [0] if len(starts) == 2 or starts and starts[0][3] == 'You' else []   # 1v1: theirs is a mirror of yours
     for i, k in enumerate(show):
         if not rows[k]: continue
         c = ex_card(ex_start_title(starts[k][3]), col_of(starts[k][2]), rows[k])
@@ -10897,6 +10897,7 @@ def main():
                 if starts:
                     tk.Label(jump, text='Zoom to', fg=FAINT, bg=INK, font=F_SMALL).pack(side='left', padx=(0, 6))
                     for i_, st_ in enumerate(starts):
+                        if len(starts) == 2 and i_: break              # a 1v1: their start is a mirror of yours
                         ex_btn(jump, ex_start_title(st_[3]), lambda i_=i_: go_start(i_)).pack(side='left', padx=(0, 6))
                     ex_btn(jump, 'Whole map', reset).pack(side='left')
             except tk.TclError: return
