@@ -12,7 +12,7 @@
 # Opponent openings: looks up your opponent's recent public games and reads how they opened in each.
 import os, sys, re, json, glob, time, zlib, struct, collections, threading, difflib, tempfile, io, shutil, math
 
-VERSION = 'v226'
+VERSION = 'v227'
 FROZEN = bool(getattr(sys, 'frozen', False))   # the Wingman.exe build: everything bundled, no pip, no .bat
 
 def clean_env():
@@ -8023,7 +8023,7 @@ def live_pill(parent, bg):
         def __init__(self):
             tk.Canvas.__init__(self, parent, bg=bg, highlightthickness=0, bd=0, cursor='hand2', height=self.H)
             self.font = tkfont.Font(family='Segoe UI', size=7, weight='bold')
-            self.text, self.col, self.solid, self.ink, self.hot = 'GO LIVE', LIVE_RED, False, 'white', False
+            self.text, self.col, self.solid, self.ink, self.hot = 'LIVE', LIVE_RED, False, 'white', False
             self.img = None
             self.spin_on, self.frames, self.fi, self.img_id = False, [], 0, None
             self.bind('<Enter>', lambda e: self._hover(True), add='+')
@@ -8575,7 +8575,7 @@ def main():
             self.create_polygon(m, y - 4, m + 5, y, m, y + 4, m - 5, y, fill=RIM, outline=BRONZE)
 
     # header: accent stripe, the map name as the headline, state pill, then the window controls
-    PANEL_W = 440                     # the overlay is always this wide inside; anything longer wraps
+    PANEL_W = 340                     # the overlay is always this wide inside; anything longer wraps (slim: it grows down, not across)
     head = tk.Frame(frame, bg=BG)
     head.grid(row=0, column=0, columnspan=4, sticky='we')
     head.columnconfigure(1, weight=1)
@@ -8603,7 +8603,7 @@ def main():
         crest_locked = _ITk.PhotoImage(_c)
     except Exception:
         pass
-    HEAD_NAME = 'Wingman'             # the crest already says AoE2; the short name keeps the header in one row
+    HEAD_NAME = ''                    # just the crest: no name beside it, so the header stays slim
     title = tk.Label(head, text=HEAD_NAME, fg=GOLDC, bg=BG, font=F_HEADLINE, anchor='w', cursor='hand2',
                      justify='left', wraplength=PANEL_W - 170)
     title.grid(row=0, column=1, sticky='w', padx=(2, 0))
@@ -9659,7 +9659,7 @@ def main():
     # so with no game on the whole panel is one row. The row below it only appears when the
     # button has something to say.
     btn_plate = tk.Frame(head, bg=RIM, padx=1, pady=1)           # dark edge around the bronze face
-    host_btn = tk.Label(btn_plate, text='Ranked invite', fg='#2a2113', bg=GOLD, font=(DISPLAY, 9, 'bold'),
+    host_btn = tk.Label(btn_plate, text='Invite', fg='#2a2113', bg=GOLD, font=(DISPLAY, 9, 'bold'),
                         padx=8, pady=3, cursor='hand2')
     host_btn.pack()
     host_btn.bind('<Enter>', lambda e: host_btn.cget('bg') == GOLD and host_btn.config(bg=GOLDD), add='+')
@@ -11772,7 +11772,7 @@ def main():
                 show('FAIL', LIVE_OFF)
                 try: root.after(0, lambda: host_msg.config(text='Go Live: ' + why))
                 except Exception: pass
-            try: root.after(8000, lambda: live_btn.set('GO LIVE', LIVE_RED, False))
+            try: root.after(8000, lambda: live_btn.set('LIVE', LIVE_RED, False))
             except Exception: pass
             if report:
                 try: root.after(0, lambda: report(ok, why))
@@ -13748,7 +13748,7 @@ def main():
                                capstyle='round', joinstyle='round')
                 sh.pack(side='left', padx=(0, 5), anchor='n', pady=(1, 0))
                 al = tk.Label(line2, text=ans, fg='#e6d9b0', bg=PANEL, font=F_SMALL, anchor='w', justify='left',
-                              wraplength=340)
+                              wraplength=PANEL_W - 60)
                 al.pack(side='left', fill='x')
                 for w in (line2, sh, al): bind_all(w)
             marks = [(nm_, sec) for nm_, sec in (('Feudal', pr.get('feudal')), ('Castle', pr.get('castle'))) if sec]
@@ -13823,7 +13823,7 @@ def main():
             intel = tk.Frame(more, bg=PANEL)
             intel.grid(row=1, column=0, sticky='w', pady=(3, 0)); intel.grid_remove()
             det = tk.Label(more, text=text, fg='#cfc8b6', bg=PANEL, font=F_SMALL, anchor='w',
-                           justify='left', wraplength=380)
+                           justify='left', wraplength=PANEL_W - 40)
             det.grid(row=2, column=0, sticky='w', pady=(2, 0)); det.grid_remove()
             if folded: more.grid_remove()
 
@@ -13862,7 +13862,7 @@ def main():
                 the end of a long name."""
                 for _ in range(24):
                     line.update_idletasks()
-                    if line.winfo_reqwidth() <= 400: break
+                    if line.winfo_reqwidth() <= PANEL_W - 40: break
                     kids = [w for w in box.winfo_children() if isinstance(w, tk.Frame)]
                     if len(kids) > 1: kids[-1].destroy()
                     elif len(nm['shown']) > 9: nm['shown'] = nm['shown'][:-3].rstrip('\u2026') + '\u2026'; show()
@@ -14072,7 +14072,7 @@ def main():
         cl.pack(side='left', padx=(0, 6)); hush(cl, ask)
         hover(cl, tone_, REDC if speaking else GOLDC)
         if a_.get('err') and not a_.get('busy'):
-            e_ = tk.Label(box, text=a_['err'], fg=REDC, bg=PANEL, font=F_SMALL, anchor='w', justify='left', wraplength=400)
+            e_ = tk.Label(box, text=a_['err'], fg=REDC, bg=PANEL, font=F_SMALL, anchor='w', justify='left', wraplength=PANEL_W - 40)
             e_.pack(fill='x', pady=(3, 0)); hush(e_)
 
     def pp_ok(p, i):
