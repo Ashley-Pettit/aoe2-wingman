@@ -12,7 +12,7 @@
 # Opponent openings: looks up your opponent's recent public games and reads how they opened in each.
 import os, sys, re, json, glob, time, zlib, struct, collections, threading, difflib, tempfile, io, shutil, math
 
-VERSION = 'v227'
+VERSION = 'v228'
 FROZEN = bool(getattr(sys, 'frozen', False))   # the Wingman.exe build: everything bundled, no pip, no .bat
 
 def clean_env():
@@ -8575,7 +8575,7 @@ def main():
             self.create_polygon(m, y - 4, m + 5, y, m, y + 4, m - 5, y, fill=RIM, outline=BRONZE)
 
     # header: accent stripe, the map name as the headline, state pill, then the window controls
-    PANEL_W = 340                     # the overlay is always this wide inside; anything longer wraps (slim: it grows down, not across)
+    PANEL_W = 280                     # the overlay is always this wide inside; anything longer wraps (slim: it grows down, not across)
     head = tk.Frame(frame, bg=BG)
     head.grid(row=0, column=0, columnspan=4, sticky='we')
     head.columnconfigure(1, weight=1)
@@ -8736,6 +8736,33 @@ def main():
 
     waiting_now = [True]                 # st does not exist yet when this first runs
 
+    _tfit = {'key': None}
+    def title_fit():
+        """Keep the map's name inside the header, whatever else is up there with it (the APM chip,
+        the build order badge, the buttons). A long name wraps onto a second line at a space; a
+        single long word with no room drops a size or two rather than being split or pushed off."""
+        try:
+            import tkinter.font as tkfont
+            txt = title.cget('text')
+            if not txt: return
+            used = 0
+            for w in head.grid_slaves(row=0):
+                if w is title: continue
+                pads = [int(float(x)) for x in re.findall(r'-?\d+(?:\.\d+)?', str(w.grid_info().get('padx', 0)))] or [0]
+                used += w.winfo_reqwidth() + (sum(pads) if len(pads) > 1 else 2 * pads[0])
+            room = max(60, PANEL_W - used - 4)
+            big = F_TITLE if waiting_now[0] else F_MAP
+            want = big
+            for f_ in (big, (DISPLAY, 11, 'bold'), (DISPLAY, 10, 'bold')):
+                want = f_
+                if max(tkfont.Font(font=f_).measure(word) for word in txt.split()) <= room: break
+            key = (txt, room, want)
+            if key != _tfit['key']:
+                _tfit['key'] = key
+                title.config(font=want, wraplength=room)
+        except Exception as e:
+            if not _tfit.get('said'): _tfit['said'] = 1; log('title fit: %r' % (e,))
+
     def idle_size(waiting):
         was = waiting_now[0]
         waiting_now[0] = waiting
@@ -8752,6 +8779,7 @@ def main():
                 sep.grid()
                 if st.get('footer', True): footsep.grid()
             frame.configure(padx=12, pady=8)
+        _tfit['key'] = None; title_fit()               # the font was just reset: fit the name again
         if was != waiting:
             try: bo_draw()                 # the strip says something different in and out of a game
             except NameError: pass         # the very first call, before it exists
@@ -8761,25 +8789,27 @@ def main():
     bo = {'name': None, 'i': 0, 'view': None, 'pop': 0, 'hidden': False, 'voice': False, 'said': -1,
           'voice_at': None, 'game_t': 0, 'pop_t': 0, 'done': False, 'done_t': 0, 'said_done': False,
           'said_set': set()}
-    BO_WRAP = 260                               # the narrowest the strip wraps to
+    BO_WRAP = min(260, PANEL_W - 40)            # the narrowest the strip wraps to: never wider than the panel
     bo_box = tk.Frame(frame, bg=PANEL, highlightthickness=1, highlightbackground=EDGE, padx=9, pady=5)
     bo_box.grid(row=3, column=0, columnspan=4, sticky='we', pady=(6, 0)); bo_box.grid_remove()
     bo_box.columnconfigure(0, weight=1)
     # the build's name is a button (with a drop-down arrow) that opens the list of builds
     bo_caprow = tk.Frame(bo_box, bg=PANEL, cursor='hand2')
-    bo_caprow.grid(row=0, column=0, sticky='w')
+    # the build's name has the top line to itself (bar the close cross): on a slim panel it has no
+    # room beside the pop counter and the arrows, which sit on the line under it, by the progress bar
+    bo_caprow.grid(row=0, column=0, columnspan=3, sticky='w')
     bo_cap = tk.Label(bo_caprow, text='', fg=GOLDC, bg=INK, font=(F_TINY[0], F_TINY[1], 'bold'), anchor='w',
                       cursor='hand2', padx=7, pady=2, highlightthickness=1, highlightbackground=RIM)
     bo_cap.pack(side='left')
     # right of the build's name: [LIVE or 3/6] [POP 12-17], both fixed widths, so nothing moves
     bo_right = tk.Frame(bo_box, bg=PANEL)
-    bo_right.grid(row=0, column=1, sticky='e')
+    bo_right.grid(row=1, column=1, sticky='e', pady=(2, 0))
     bo_at = tk.Label(bo_right, text='', fg=GOLDD, bg=PANEL, font=(DISPLAY, 10, 'bold'), anchor='e', padx=2, pady=0,
                      width=9)                    # one width for 'POP 7' and 'POP 12-17', so nothing beside it shifts
     bo_at.pack(side='right')
     # back and forward through the steps; your pop moving on brings it back to where you are
     bo_navf = tk.Frame(bo_box, bg=PANEL)
-    bo_navf.grid(row=0, column=2, sticky='e', padx=(6, 0))
+    bo_navf.grid(row=1, column=2, sticky='e', padx=(4, 0), pady=(2, 0))
     bo_back = tk.Label(bo_navf, text='\u25c2', fg=MUT, bg=PANEL, font=('Segoe UI', 14, 'bold'), padx=4, cursor='hand2')
     bo_fwd = tk.Label(bo_navf, text='\u25b8', fg=MUT, bg=PANEL, font=('Segoe UI', 14, 'bold'), padx=4, cursor='hand2')
     # One fixed space before the arrows, for either the LIVE button (looking at another step) or
@@ -8831,12 +8861,12 @@ def main():
         return t_.rstrip(' ,.') + '\u2026'
     # how far through the build you are: one short bar per step, gold for the one you are on
     bo_prog = tk.Canvas(bo_box, height=3, bg=PANEL, highlightthickness=0, bd=0)
-    bo_prog.grid(row=1, column=0, columnspan=4, sticky='we', pady=(3, 3))
+    bo_prog.grid(row=1, column=0, sticky='we', padx=(0, 8), pady=(2, 0))   # beside the pop counter
     def bo_prog_draw(_e=None):
         bo_prog.delete('all')
         found_ = build_by_name(bo['name'])
         if not found_: return
-        n = len(found_[2]); w = max(1, bo_prog.winfo_width()); gap = 3
+        n = len(found_[2]); w = max(1, bo_prog.winfo_width()); gap = 3 if w >= 10 * n else 2   # tighter when it sits beside the counter
         seg = (w - gap * (n - 1)) / float(n)
         v = bo['view']
         for k in range(n):
@@ -13735,8 +13765,11 @@ def main():
             lead = tk.Label(line1, text='%s %d/%d' % (pr['opening'], pr['observed'], pr['matches']),
                             fg=GOLDD, bg=PANEL, font=(DISPLAY, 9, 'bold'))
             lead.pack(side='left')
-            when = tk.Label(line1, text='', fg=MUT, bg=PANEL, font=F_SMALL)
-            when.pack(side='left', padx=(8, 0))
+            # the Feudal and Castle times on a line of their own, under the bar: the countdown makes
+            # them longer as the time comes up, and a slim panel has no room for that beside it
+            when = tk.Label(box, text='', fg=MUT, bg=PANEL, font=F_SMALL, anchor='w', justify='left',
+                            wraplength=PANEL_W - 60)
+            when.pack(fill='x', anchor='w', padx=(18, 0))
             for w in (box, line1, ic, bar, lead, when): bind_all(w)
             # and what to do about it: a stock answer to the way they usually open
             ans = opening_answer(pr['opening'])
@@ -13748,7 +13781,7 @@ def main():
                                capstyle='round', joinstyle='round')
                 sh.pack(side='left', padx=(0, 5), anchor='n', pady=(1, 0))
                 al = tk.Label(line2, text=ans, fg='#e6d9b0', bg=PANEL, font=F_SMALL, anchor='w', justify='left',
-                              wraplength=PANEL_W - 60)
+                              wraplength=PANEL_W - 66)
                 al.pack(side='left', fill='x')
                 for w in (line2, sh, al): bind_all(w)
             marks = [(nm_, sec) for nm_, sec in (('Feudal', pr.get('feudal')), ('Castle', pr.get('castle'))) if sec]
@@ -13775,21 +13808,31 @@ def main():
         # one opponent: shown in full. Two or more: each starts as just its line, to save room;
         # click a player's line (or the arrow) to open or close them
         folded = len(opps) > 1
+        # The rating's spot: as wide as the biggest number it can hold ('2999' and 'TG 2999'), so a
+        # three or four digit rating, or a team rating only, all sit in the same place.
+        RATE_F = (DISPLAY, 11, 'bold')
+        LINE_W = PANEL_W - 22                       # the room across a player's line inside the box
+        def _w(text_, font_, **kw):
+            p_ = tk.Label(opp_area, text=text_, font=font_, **kw); w_ = p_.winfo_reqwidth(); p_.destroy(); return w_
+        rate_w = (_w('9999', RATE_F) + 2, _w('TG 9999', F_TINY, padx=0) + 8)
         opp_area.columnconfigure(0, weight=1)                      # the rating stays hard right, folded or not
         for i, p in enumerate(opps):
             name, text = civ_text(p['civ'], strings, icons)
             tone = name_colour(p.get('colour'), RED)        # the colour the game writes their name in
             solid = player_colour(p.get('colour'))[0] or tone   # and the one it paints them in
-            nm = {'shown': p['name'] if len(p['name']) <= 20 else p['name'][:19] + '\u2026'}
+            nm = {'shown': p['name'] if len(p['name']) <= 22 else p['name'][:21] + '\u2026'}
             row = tk.Frame(opp_area, bg=PANEL)
             row.grid(row=i + 1, column=0, sticky='we', pady=(3 if i else 0, 0))
             row.columnconfigure(0, weight=1)
 
-            # The player's line: who they are, their civ, what they open with, and their ladder
-            # rating. 1v1 is the number that matters, so it is the big one; the team rating sits
-            # beside it, quieter. Click the line and everything under it folds away.
+            # The player's line: who they are and their ladder rating, with their civ and what they
+            # open with on the line under it. 1v1 is the number that matters, so it is the big one;
+            # the team rating sits beside it, quieter. The rating has a spot of its own, hard right and
+            # kept as wide as the biggest rating can be, so it is never pushed off the edge and nothing
+            # moves when it comes in. Click the line and everything under it folds away.
             top = tk.Frame(row, bg=PANEL); top.grid(row=0, column=0, sticky='we')
-            top.columnconfigure(4, weight=1)
+            top.columnconfigure(2, weight=1)
+            top.columnconfigure(3, minsize=rate_w[0]); top.columnconfigure(4, minsize=rate_w[1])
             dot = tk.Canvas(top, width=11, height=11, bg=PANEL, highlightthickness=0, cursor='hand2')
             dot.create_oval(1, 1, 10, 10, fill=solid, outline=RIM)
             # (no coloured dot: the name is already in their colour) a small arrow: open or closed
@@ -13798,20 +13841,23 @@ def main():
             chev.grid(row=0, column=0, sticky='w')
             who = tk.Label(top, text='', fg=tone, bg=PANEL, font=F_HEAD, anchor='w', cursor='hand2')
             who.grid(row=0, column=1, sticky='w')
-            # the civ's name opens the notes on that civ, with a small arrow to say it does
-            civf = tk.Frame(top, bg=PANEL, cursor='hand2')
-            civf.grid(row=0, column=2, sticky='w', padx=(8, 0), pady=(2, 0))
+            elo1 = tk.Label(top, text='', fg=GOLDD, bg=PANEL, font=RATE_F, anchor='e')
+            elo1.grid(row=0, column=3, sticky='e')
+            elo2 = tk.Label(top, text='', fg=MUT, bg=PANEL, font=F_TINY, anchor='w')
+            elo2.grid(row=0, column=4, sticky='w', padx=(5, 0))
+            # the second line: the civ's name (it opens the notes on that civ, with a small arrow to
+            # say it does) and their usual openings beside it, or under it if there is no room
+            sub = tk.Frame(top, bg=PANEL)
+            sub.grid(row=1, column=1, columnspan=4, sticky='w')
+            civf = tk.Frame(sub, bg=PANEL, cursor='hand2')
+            civf.grid(row=0, column=0, sticky='w')
             civl = tk.Label(civf, text=name.upper(), fg=TXT, bg=PANEL, font=(DISPLAY, 9, 'bold'),
                             anchor='w', cursor='hand2')
             civl.pack(side='left')
             u3 = tk.Label(civf, text='\u25be', fg=MUT, bg=PANEL, font=F_SMALL, cursor='hand2', padx=3)
             u3.pack(side='left')
-            opn = tk.Frame(top, bg=PANEL)
-            opn.grid(row=0, column=3, sticky='w', padx=(8, 0))
-            elo1 = tk.Label(top, text='', fg=GOLDD, bg=PANEL, font=(DISPLAY, 11, 'bold'), anchor='e')
-            elo1.grid(row=0, column=5, sticky='e')
-            elo2 = tk.Label(top, text='', fg=MUT, bg=PANEL, font=F_TINY, anchor='e')
-            elo2.grid(row=0, column=6, sticky='e', padx=(6, 0))
+            opn = tk.Frame(sub, bg=PANEL)
+            opn.grid(row=0, column=1, sticky='w', padx=(6, 0))
 
             # Under it: what beats their unique unit, and behind that line the notes on the civ.
             more = tk.Frame(row, bg=PANEL)
@@ -13843,8 +13889,10 @@ def main():
             u1 = tk.Label(beat, text=uu or 'Civ notes', fg='#e6d9b0', bg=PANEL, font=F_SMALL, cursor='hand2')
             u1.pack(side='left')
             u2 = tk.Label(beat, text=('  \u2192 ' + beats) if beats else '',
-                          fg=GREEN if beats else FAINT, bg=PANEL, font=F_SMALL, cursor='hand2')
-            u2.pack(side='left')
+                          fg=GREEN if beats else FAINT, bg=PANEL, font=F_SMALL, cursor='hand2',
+                          anchor='nw', justify='left')
+            u2.config(wraplength=max(90, LINE_W - 18 - 22 - u1.winfo_reqwidth()))
+            u2.pack(side='left', anchor='n')
 
             def name_now(h=who, box=more, nm=nm, ch=chev):
                 h.config(text=nm['shown'])
@@ -13857,23 +13905,32 @@ def main():
                 """A click on the civ's name (or the unique unit's line): the notes on the civ."""
                 if not box.winfo_manager(): box.grid(); show()  # folded away: open it to show them
                 toggle(dt); arrow.config(text='\u25b4' if dt.winfo_manager() else '\u25be')
-            def fit(line=top, box=opn, nm=nm, show=name_now):
-                """Keep the player's line inside the panel. The second opening goes first, then
-                the end of a long name."""
+            def fit(line=top, box=opn, under=sub, civ_=civf, nm=nm, show=name_now):
+                """Keep the player's lines inside the box. The top line is the name and the rating:
+                the rating's spot is always kept, so a long name is shortened to fit beside it. The
+                line under it is the civ and their openings: a second opening goes first, then the
+                openings move down to a line of their own. Nothing is pushed off the edge."""
+                if str(box.grid_info().get('row', 0)) != '0':       # start from one line, then see
+                    box.grid_configure(row=0, column=1, columnspan=1, padx=(6, 0), pady=0)
+                lead_w = line.grid_slaves(row=0, column=0)[0].winfo_reqwidth()   # the fold arrow
+                who_ = line.grid_slaves(row=0, column=1)[0]
                 for _ in range(24):
-                    line.update_idletasks()
-                    if line.winfo_reqwidth() <= PANEL_W - 40: break
-                    kids = [w for w in box.winfo_children() if isinstance(w, tk.Frame)]
-                    if len(kids) > 1: kids[-1].destroy()
-                    elif len(nm['shown']) > 9: nm['shown'] = nm['shown'][:-3].rstrip('\u2026') + '\u2026'; show()
+                    if lead_w + who_.winfo_reqwidth() + rate_w[0] + rate_w[1] <= LINE_W: break
+                    if len(nm['shown']) > 6: nm['shown'] = nm['shown'][:-2].rstrip('\u2026') + '\u2026'; show()
                     else: break
+                for _ in range(4):
+                    under.update_idletasks()
+                    if lead_w + under.winfo_reqwidth() <= LINE_W: break
+                    kids = [w for w in box.winfo_children() if isinstance(w, tk.Frame)]
+                    if len(kids) > 1: kids[-1].destroy(); continue
+                    box.grid_configure(row=1, column=0, columnspan=2, padx=(0, 0), pady=(2, 0)); break
             name_now()
             hover(who, tone, lighten(tone, 0.35))
-            for w in (top, dot, chev, who, opn): st['actions'][w] = fold
+            for w in (top, dot, chev, who, opn, sub, elo1, elo2): st['actions'][w] = fold
             hover(chev, MUT, GOLDD)
             for w in [beat] + beat.winfo_children() + [civf, civl, u3]: st['actions'][w] = notes
             hover(civl, TXT, GOLDD); hover(u3, MUT, GOLDD)
-            for w in (row, top, dot, chev, who, civf, civl, opn, more, beat, det, u1, u2, u3): bind_all(w)
+            for w in (row, top, dot, chev, who, sub, civf, civl, opn, more, beat, det, u1, u2, u3, elo1, elo2): bind_all(w)
 
             # the civ's usual openings until their own games have been read
             def chips(box, tops, lead_colour, click, after):
@@ -14019,7 +14076,14 @@ def main():
             t_ = tk.Label(line, text='AI counter plan', fg=MUT, bg=PANEL, font=(F_SMALL[0], F_SMALL[1], 'bold'), cursor='hand2')
             t_.pack(side='left'); hush(t_, locked_click)
             t2 = tk.Label(line, text='  \u00b7  unlock with your Claude key in Settings', fg=FAINT, bg=PANEL, font=F_SMALL, cursor='hand2')
-            t2.pack(side='left'); hush(t2, locked_click); hush(line, locked_click)
+            if 20 + t_.winfo_reqwidth() + t2.winfo_reqwidth() > PANEL_W - 22:     # no room beside it: under it
+                t2.destroy()
+                t2 = tk.Label(box, text='Unlock it with your Claude key in Settings', fg=FAINT, bg=PANEL, font=F_SMALL,
+                              cursor='hand2', anchor='w', justify='left', wraplength=PANEL_W - 44)
+                t2.pack(fill='x', padx=(20, 0))
+            else:
+                t2.pack(side='left')
+            hush(t2, locked_click); hush(line, locked_click)
             return
         def speak(txt):
             """Read the advice out, and keep the button showing Stop until it's finished."""
@@ -14158,7 +14222,7 @@ def main():
     def fast():
         try:
             wake_check()
-            refresh(); hover_fade(); foot_fit()
+            refresh(); hover_fade(); foot_fit(); title_fit()
             try: apm_tick()
             except Exception as e:
                 if not st.get('apm_err2'): st['apm_err2'] = 1; log('live apm tick: %r' % (e,))
