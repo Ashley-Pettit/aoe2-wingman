@@ -12,7 +12,7 @@
 # Opponent openings: looks up your opponent's recent public games and reads how they opened in each.
 import os, sys, re, json, glob, time, zlib, struct, collections, threading, difflib, tempfile, io, shutil, math
 
-VERSION = 'v228'
+VERSION = 'v229'
 FROZEN = bool(getattr(sys, 'frozen', False))   # the Wingman.exe build: everything bundled, no pip, no .bat
 
 def clean_env():
@@ -3789,12 +3789,24 @@ def score_rect(cw, ch):
     is followed. The list is pinned to the panel's bottom right corner and grows upwards."""
     s = ch / 2160.0
     xo, yo = 3840, 1800
+    left0, top0 = cw - 3840 * s, ch - 2160 * s               # the stock panel: the whole canvas, pinned bottom right
     try:
-        vp = (ui_json('scorepanel.json') or {})['Collection']['Widgets'][0]['Widget']['ViewPort']
+        col = (ui_json('scorepanel.json') or {})['Collection']
+        vp = col['Widgets'][0]['Widget']['ViewPort']
         xo, yo = vp['xorigin'], vp['yorigin']
+        # a UI mod can pin the panel elsewhere (GodMode centres it on wide screens), so place the panel first
+        cv = col['ViewPort']
+        av, ah = _align(cv.get('alignment', 'BottomRight'))
+        pw, ph = cv['width'] * s, cv['height'] * s
+        px = (cv['xorigin'] * s if ah == 'Left' else cw - (3840 - cv['xorigin']) * s if ah == 'Right'
+              else cw / 2.0 + (cv['xorigin'] - 1920) * s)
+        py = (cv['yorigin'] * s if av == 'Top' else ch - (2160 - cv['yorigin']) * s if av == 'Bottom'
+              else ch / 2.0 + (cv['yorigin'] - 1080) * s)
+        left0 = px - (pw / 2 if ah == 'Centre' else pw if ah == 'Right' else 0)
+        top0 = py - (ph / 2 if av == 'Centre' else ph if av == 'Bottom' else 0)
     except Exception:
         pass
-    right, bottom = cw - (3840 - xo) * s, ch - (2160 - yo) * s
+    right, bottom = left0 + xo * s, top0 + yo * s
     w, h = 1000 * s, 480 * s                                  # eight players' worth of lines
     x0, y0 = max(0, right - w), max(0, bottom - h)
     return int(x0), int(y0), int(right - x0), int(bottom - y0)
