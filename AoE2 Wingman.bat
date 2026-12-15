@@ -12,7 +12,7 @@
 # Opponent openings: looks up your opponent's recent public games and reads how they opened in each.
 import os, sys, re, json, glob, time, zlib, struct, collections, threading, difflib, tempfile, io, shutil, math
 
-VERSION = 'v229'
+VERSION = 'v230'
 FROZEN = bool(getattr(sys, 'frozen', False))   # the Wingman.exe build: everything bundled, no pip, no .bat
 
 def clean_env():
@@ -8757,6 +8757,7 @@ def main():
             import tkinter.font as tkfont
             txt = title.cget('text')
             if not txt: return
+            if txt == _tfit.get('shown'): txt = _tfit['orig']     # what we put up last time: start from the real name
             used = 0
             for w in head.grid_slaves(row=0):
                 if w is title: continue
@@ -8764,14 +8765,18 @@ def main():
                 used += w.winfo_reqwidth() + (sum(pads) if len(pads) > 1 else 2 * pads[0])
             room = max(60, PANEL_W - used - 4)
             big = F_TITLE if waiting_now[0] else F_MAP
-            want = big
-            for f_ in (big, (DISPLAY, 11, 'bold'), (DISPLAY, 10, 'bold')):
-                want = f_
-                if max(tkfont.Font(font=f_).measure(word) for word in txt.split()) <= room: break
-            key = (txt, room, want)
+            # MegaRandom has no space to wrap at: it may break where its words join (Mega Random), never mid word
+            joined = re.sub(r'(?<=[a-z])(?=[A-Z])', ' ', txt)
+            tries = [(t_, f_) for t_ in dict.fromkeys((txt, joined)) for f_ in (big, (DISPLAY, 11, 'bold'), (DISPLAY, 10, 'bold'))]
+            tries += [(joined, (DISPLAY, 9, 'bold')), (joined, (DISPLAY, 8, 'bold'))]
+            show_, want = tries[-1]
+            for t_, f_ in tries:
+                if max(tkfont.Font(font=f_).measure(word) for word in t_.split()) <= room: show_, want = t_, f_; break
+            key = (txt, room, want, show_)
             if key != _tfit['key']:
                 _tfit['key'] = key
-                title.config(font=want, wraplength=room)
+                _tfit['orig'], _tfit['shown'] = txt, show_
+                title.config(text=show_, font=want, wraplength=room)
         except Exception as e:
             if not _tfit.get('said'): _tfit['said'] = 1; log('title fit: %r' % (e,))
 
