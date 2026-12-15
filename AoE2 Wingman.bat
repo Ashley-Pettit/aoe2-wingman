@@ -12,7 +12,7 @@
 # Opponent openings: looks up your opponent's recent public games and reads how they opened in each.
 import os, sys, re, json, glob, time, zlib, struct, collections, threading, difflib, tempfile, io, shutil, math
 
-VERSION = 'v230'
+VERSION = 'v231'
 FROZEN = bool(getattr(sys, 'frozen', False))   # the Wingman.exe build: everything bundled, no pip, no .bat
 
 def clean_env():
@@ -8751,8 +8751,7 @@ def main():
     _tfit = {'key': None}
     def title_fit():
         """Keep the map's name inside the header, whatever else is up there with it (the APM chip,
-        the build order badge, the buttons). A long name wraps onto a second line at a space; a
-        single long word with no room drops a size or two rather than being split or pushed off."""
+        the build order badge, the buttons). A name too long for that row moves to a row of its own under it."""
         try:
             import tkinter.font as tkfont
             txt = title.cget('text')
@@ -8765,18 +8764,20 @@ def main():
                 used += w.winfo_reqwidth() + (sum(pads) if len(pads) > 1 else 2 * pads[0])
             room = max(60, PANEL_W - used - 4)
             big = F_TITLE if waiting_now[0] else F_MAP
-            # MegaRandom has no space to wrap at: it may break where its words join (Mega Random), never mid word
-            joined = re.sub(r'(?<=[a-z])(?=[A-Z])', ' ', txt)
-            tries = [(t_, f_) for t_ in dict.fromkeys((txt, joined)) for f_ in (big, (DISPLAY, 11, 'bold'), (DISPLAY, 10, 'bold'))]
-            tries += [(joined, (DISPLAY, 9, 'bold')), (joined, (DISPLAY, 8, 'bold'))]
-            show_, want = tries[-1]
-            for t_, f_ in tries:
-                if max(tkfont.Font(font=f_).measure(word) for word in t_.split()) <= room: show_, want = t_, f_; break
-            key = (txt, room, want, show_)
+            # a name too long for the header row gets a row of its own under it, the whole width of the panel (v231)
+            fits = tkfont.Font(font=big).measure(txt) <= room
+            wide = room if fits else PANEL_W - 4
+            want = big
+            for f_ in (big, (DISPLAY, 11, 'bold'), (DISPLAY, 10, 'bold')):
+                want = f_
+                if max(tkfont.Font(font=f_).measure(word) for word in txt.split()) <= wide: break
+            key = (txt, room, want, fits)
             if key != _tfit['key']:
                 _tfit['key'] = key
-                _tfit['orig'], _tfit['shown'] = txt, show_
-                title.config(text=show_, font=want, wraplength=room)
+                _tfit['orig'], _tfit['shown'] = txt, txt
+                title.config(text=txt, font=want, wraplength=wide)
+                if fits: title.grid(row=0, column=1, columnspan=1, sticky='w', padx=(2, 0), pady=0)
+                else: title.grid(row=1, column=0, columnspan=8, sticky='w', padx=(2, 0), pady=(3, 0))
         except Exception as e:
             if not _tfit.get('said'): _tfit['said'] = 1; log('title fit: %r' % (e,))
 
