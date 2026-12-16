@@ -12,7 +12,7 @@
 # Opponent openings: looks up your opponent's recent public games and reads how they opened in each.
 import os, sys, re, json, glob, time, zlib, struct, collections, threading, difflib, tempfile, io, shutil, math
 
-VERSION = 'v231'
+VERSION = 'v232'
 FROZEN = bool(getattr(sys, 'frozen', False))   # the Wingman.exe build: everything bundled, no pip, no .bat
 
 def clean_env():
@@ -3665,17 +3665,23 @@ def minimap_colours():
             out[i] = (int(c[0]), int(c[1]), int(c[2]))
     return out
 
-def minimap_gold_diamond(bgr, np):
+def minimap_gold_diamond(bgr, np, want=None):
     """The minimap's diamond from its gold edge line: (cx, cy, a, b, score) inside the grab, or None.
     Each edge is a straight line, so for the right slope the gold pixels pile up on just two
     values of x - y/q (one pair of sides) and two of x + y/q (the other pair). The frame's
     straight lines and corner bits don't pile up, so they can't fool it. Works on any map,
-    explored or not, All Visible included."""
+    explored or not, All Visible included. want is about where the map should be (cx, cy, a, b):
+    gold well away from its edges is left out. Sand in the game world is gold as well, so it has
+    to be a line: gold on it, and not much gold just inside or just outside it."""
     B, G, R = bgr[:, :, 0], bgr[:, :, 1], bgr[:, :, 2]
     # gold or bright yellow (the frame's colour changes with the game's UI): warm, bright, not white
     gold = (R >= 180) & (G >= 130) & (B <= 140) & (R - B >= 90) & (G - R <= 10) & (R - G <= 75)
     ys, xs = np.nonzero(gold)
     gh, gw = gold.shape
+    ax, ay = xs, ys                              # all of it, for the line check at the end
+    if want:
+        r = np.abs(xs - want[0]) / float(want[2]) + np.abs(ys - want[1]) / float(want[3])
+        near = (r > 0.75) & (r < 1.25); xs, ys = xs[near], ys[near]
     if len(xs) < 150: return None
     xs = xs.astype(np.float64); ys = ys.astype(np.float64)
     def peaks(vals):
@@ -3699,7 +3705,83 @@ def minimap_gold_diamond(bgr, np):
         if best is None or sc > best[4]:
             pp, mm = (u1 + u2) / 2.0, (v1 + v2) / 2.0
             best = ((pp + mm) / 2.0, (mm - pp) / 2.0 * q, a, a * q, sc)
+    if best:
+        cx, cy, a, b = best[:4]
+        r = np.abs(ax - cx) / a + np.abs(ay - cy) / b
+        def share(r1, r2): return ((r >= r1) & (r <= r2)).sum() / (2.0 * a * b * (r2 * r2 - r1 * r1))
+        on = share(1 - 1.5 / a, 1 + 1.5 / a)
+        if max(share(0.88, 0.95), share(1.05, 1.12)) > on * 0.5: return None
     return best
+
+def minimap_black_diamond(bgr, np, want):
+    """The minimap's diamond from its unexplored ground: (cx, cy, a, b, score) inside the grab, or None.
+    Ground you haven't explored is pure black on the minimap, so early on the map is a black diamond,
+    gold line round it or not. Along each row the black starts on one of its left sides and stops on
+    one of its right sides, and for the right slope those spots pile up on four straight lines, the
+    same way the gold line does. Ground you've seen, the camera box and writing over the map only
+    cost it a few rows. want is about where the map should be (cx, cy, a, b): only spots near its
+    edges count, so black in the game world can't be taken for it."""
+    wx, wy, wa, wb = [float(v) for v in want]
+    black = bgr.max(axis=2) < 14
+    gh, gw = black.shape
+    step = np.diff(np.pad(black, ((0, 0), (1, 1))).astype(np.int8), axis=1)
+    def spots(sign):                             # 1: where black starts along a row, -1: where it stops
+        ys, xs = np.nonzero(step == sign)
+        r = np.abs(xs - wx) / wa + np.abs(ys - wy) / wb
+        ok = (xs > 0) & (xs < gw) & (r > 0.75) & (r < 1.25)       # not the rim of the grab itself
+        return xs[ok] - 0.5, ys[ok].astype(np.float64)
+    (lx, ly), (rx, ry) = spots(1), spots(-1)
+    up, down = ly < wy + wb * 0.25, ly > wy - wb * 0.25
+    rup, rdown = ry < wy + wb * 0.25, ry > wy - wb * 0.25
+    # top left, bottom right (x + y/q stays put along them), bottom left, top right (x - y/q does)
+    sides = ((lx[up], ly[up], 1), (rx[rdown], ry[rdown], 1), (lx[down], ly[down], -1), (rx[rup], ry[rup], -1))
+    if min(len(s_[0]) for s_ in sides) < 8: return None
+    best = None
+    for q in np.arange(0.44, 0.62, 0.005):
+        at, n, keep = [], [], []
+        for xs, ys, sg in sides:
+            c = xs + sg * ys / q; o = np.sort(c)
+            got = np.searchsorted(o, o + 2.5, side='right') - np.arange(len(o))   # the fullest 2.5 pixels
+            i = int(got.argmax()); n.append(int(got[i])); at.append(o[i])
+            keep.append((c >= o[i]) & (c <= o[i] + 2.5))
+        a1, a2 = (at[1] - at[0]) / 2.0, (at[3] - at[2]) / 2.0
+        if abs(a1 - a2) > max(4.0, wa * 0.03) or a1 <= 0: continue
+        if best is None or sum(n) > best[0]: best = (sum(n), n, keep, q, (a1 + a2) / 2.0)
+    if best is None: return None
+    _n, n, keep, q, a = best
+    # all four sides share one slope: fit them together, off the spots that lined up
+    A, B = [], []
+    for j, ((xs, ys, sg), k_) in enumerate(zip(sides, keep)):
+        m = np.zeros((int(k_.sum()), 5)); m[:, j] = 1; m[:, 4] = -sg * ys[k_]
+        A.append(m); B.append(xs[k_])
+    c0, c1, c2, c3, s = np.linalg.lstsq(np.concatenate(A), np.concatenate(B), rcond=None)[0]
+    if s <= 0: return None
+    pp, mm, a = (c0 + c1) / 2.0, (c2 + c3) / 2.0, ((c1 - c0) + (c3 - c2)) / 4.0
+    # how much of each side lined up. The weakest side can be half gone (explored, or the black past
+    # the edge of the world is behind it) as long as the rest are there
+    part = sorted(v / max(a / s, 1.0) for v in n)
+    return (pp + mm) / 2.0, (pp - mm) / (2.0 * s), a, a / s, float(min(part[0] * 2, part[1]))
+
+def minimap_fit_ok(fit, want):
+    """Is this diamond about where the layout says the map is, and about its size?"""
+    try: (cx, cy, a, b), (wx, wy, wa, wb) = fit[:4], want
+    except (TypeError, ValueError): return False
+    return (abs(cx - wx) <= wa * 0.2 and abs(cy - wy) <= wb * 0.3 and
+            0.7 <= a / float(wa) <= 1.25 and 0.7 <= b / float(wb) <= 1.25)
+
+def minimap_find(bgr, np, want, kept=None):
+    """Where the map itself is in a grab of the minimap: ((cx, cy, a, b), how, seen). seen is True
+    when its edges were found on the screen, False when it goes by an earlier look or the layout.
+    The screen is only believed close to where the layout puts the map (want). Gold and black line
+    up by chance now and then, and one wrong look used to be kept for every game after it."""
+    bd = minimap_black_diamond(bgr, np, want)    # early on it's nearly all unexplored, whatever the frame looks like
+    if bd and bd[4] >= 0.5 and minimap_fit_ok(bd, want): return bd[:4], 'unexplored edge', True
+    gd = minimap_gold_diamond(bgr, np, want)     # All Visible, say: the gold line round it, if the UI has one
+    if gd and gd[4] >= 0.5:
+        fit = (gd[0], gd[1], gd[2] * (1 - 0.0135), gd[3] * (1 - 0.017))     # the map starts just inside the line
+        if minimap_fit_ok(fit, want): return fit, 'gold edge', True
+    if kept and minimap_fit_ok(kept, want): return tuple(kept), 'last good look', False
+    return tuple(want), 'layout', False
 
 def _align(a):
     """'BottomCentre' -> ('Bottom', 'Centre'). The vertical word comes first."""
@@ -3709,8 +3791,9 @@ def _align(a):
             return v, ('Centre' if h == 'Centre' else h)
     return 'Top', 'Left'
 
-def minimap_rect(cw, ch):
-    """The minimap's box on screen, worked out from the game's own mappanel.json.
+def minimap_boxes(cw, ch):
+    """The minimap's boxes on screen, worked out from the game's own mappanel.json: the whole
+    widget's, and the one inside it that the map is drawn in (None if the layout doesn't say).
     The UI is laid out on a 3840x2160 canvas scaled by screen height and pinned to the edges,
     so this follows a UI mod moving the minimap, and any resolution, without being told."""
     d = ui_json('mappanel.json')
@@ -3748,14 +3831,30 @@ def minimap_rect(cw, ch):
         mv = find(node, 'MapView')
         if not mv: return None
         box = child(mv['ViewPort'], box)
-        x, y, w, h = box
-        pad = 0.06                                              # a little slack for layout rounding
-        x, y = x - w * pad, y - h * pad
-        w, h = w * (1 + 2 * pad), h * (1 + 2 * pad)
-        return int(round(x)), int(round(y)), int(round(w)), int(round(h))
+        try: inner = child(mv['Image'], box)
+        except (KeyError, TypeError): inner = None
+        return box, inner if inner and inner[2] > 0 and inner[3] > 0 else None
     except Exception as e:
         log('could not work out where the minimap is: %r' % (e,))
         return None
+
+def minimap_rect(cw, ch):
+    """The minimap's box on screen, with a bit round it."""
+    boxes = minimap_boxes(cw, ch)
+    if not boxes: return None
+    x, y, w, h = boxes[0]
+    pad = 0.06                                                  # a little slack for layout rounding
+    x, y = x - w * pad, y - h * pad
+    w, h = w * (1 + 2 * pad), h * (1 + 2 * pad)
+    return int(round(x)), int(round(y)), int(round(w)), int(round(h))
+
+def minimap_expected(cw, ch):
+    """About where the map's own diamond is on screen: (middle x, middle y, half width, half height).
+    Good to a couple of percent, so it's what a look at the screen gets checked against."""
+    boxes = minimap_boxes(cw, ch)
+    if not boxes: return None
+    x, y, w, h = boxes[1] or boxes[0]
+    return x + w / 2.0, y + h / 2.0, w / 2.0 * 0.985, h / 2.0 * 0.98     # drawn a hair inside its box
 
 # ---------------------------------------------------------------- score check: is this game gone?
 # Reads the score list the game draws in the corner of your own screen ('Name: 1234/5678', which is
@@ -10280,6 +10379,10 @@ def main():
             col = minimap_colours().get(colour_idx)
             if not col: log('tc ring: no minimap colour for you'); return
             grab = _grabber()
+            # not on the loading screen: it has a little map and plenty of gold and black of its own
+            for _w in range(600):
+                if not loadw.showing or st.get('last') != game: break
+                time.sleep(0.4)
             for attempt in range(20):
                 time.sleep(1 if attempt < 3 else 3)              # soon: the camera starts on your TC
                 if st.get('last') != game: return               # that game is over
@@ -10287,65 +10390,29 @@ def main():
                 if not h_ or _win()[2].GetForegroundWindow() != h_:
                     seen['front'] += 1; continue
                 x, y, w, hh = client_rect(h_)
-                box = minimap_rect(w, hh)
-                if not box: log('tc ring: could not find the minimap'); return
+                box, want = minimap_rect(w, hh), minimap_expected(w, hh)
+                if not box or not want: log('tc ring: could not find the minimap'); return
                 bx, by, bw, bh = box
-                PAD = 0.06
-                cx, cy = bw / 2.0, bh / 2.0
-                a, b = bw / (2 * (1 + 2 * PAD)), bh / (2 * (1 + 2 * PAD))
                 # only what is on the screen: past its edge a grab comes back black, which would
                 # look just like unexplored map
-                if bx < 0: cx += bx; bw += bx; bx = 0
-                if by < 0: cy += by; bh += by; by = 0
+                if bx < 0: bw += bx; bx = 0
+                if by < 0: bh += by; by = 0
                 bw, bh = min(bw, w - bx), min(bh, hh - by)
                 if bw < 60 or bh < 30: log('tc ring: the minimap is off the screen'); return
                 raw, gw, gh = grab((x + bx, y + by, bw, bh, 1))
                 bgr = np.frombuffer(raw, dtype=np.uint8).reshape(gh, gw, 4)[:, :, :3].astype(np.int16)
-                how = 'layout'
-                # The map itself, off the screen rather than the layout file (mods move and resize it).
-                # Best: its gold edge line, there whatever the map looks like.
-                gd = minimap_gold_diamond(bgr, np)
-                if gd and gd[4] >= 0.5:
-                    cx, cy = gd[0], gd[1]
-                    a, b = gd[2] * (1 - 0.0135), gd[3] * (1 - 0.017)    # the map starts just inside the line
-                    how = 'gold edge'
-                    fit_ = (round(cx + bx, 1), round(cy + by, 1), round(a, 1), round(b, 1))
-                    orbit['fits'][(w, hh)] = fit_
-                    try:                                         # kept for next time, in case that look fails
-                        c_ = load_settings(); fs_ = dict(c_.get('tc_map_fit') or {})
-                        if fs_.get('%dx%d' % (w, hh)) != list(fit_):
-                            fs_['%dx%d' % (w, hh)] = list(fit_); c_['tc_map_fit'] = fs_; save_settings(c_)
-                    except Exception: pass
-                elif (w, hh) in orbit['fits'] or '%dx%d' % (w, hh) in (load_settings().get('tc_map_fit') or {}):
-                    # the edge didn't show this time (something over it): the map is the same shape
-                    # on this screen as the last time it did
-                    fx, fy, a, b = orbit['fits'].get((w, hh)) or load_settings()['tc_map_fit']['%dx%d' % (w, hh)]
-                    cx, cy = fx - bx, fy - by; how = 'last good look'
-                else:
-                    # Next: everything you have not explored is pure black, so the black diamond's
-                    # far corners are the map's corners
-                    blk = bgr.max(axis=2) < 14
-                    def run_(counts, need):
-                        best_, cur_, start_ = (0, 0, 0), 0, 0
-                        for i_, c_ in enumerate(counts.tolist()):
-                            if c_ >= need:
-                                if cur_ == 0: start_ = i_
-                                cur_ += 1
-                                if cur_ > best_[0]: best_ = (cur_, start_, i_)
-                            else:
-                                cur_ = 0
-                        return best_
-                    if int(blk.sum()) > 2000:
-                        rr = run_(blk.sum(axis=1), 3); cc = run_(blk.sum(axis=0), 3)
-                        if rr[0] > 20 and cc[0] > 40:
-                            y0_, y1_, x0_, x1_ = rr[1], rr[2], cc[1], cc[2]
-                            a2, b2 = (x1_ - x0_) / 2.0, (y1_ - y0_) / 2.0
-                            if 1.6 < a2 / max(b2, 1) < 2.4 and a2 > bw * 0.25:
-                                cx, cy, a, b = (x0_ + x1_) / 2.0, (y0_ + y1_) / 2.0, a2, b2
-                                how = 'screen'
-                    if how == 'layout' and (w, hh) in orbit['fits']:
-                        fx, fy, a, b = orbit['fits'][(w, hh)]       # what the gold edge showed last time
-                        cx, cy = fx - bx, fy - by; how = 'last good look'
+                # The map itself, off the screen, with the layout file only to say roughly where
+                size_ = '%dx%d' % (w, hh)
+                want = (want[0] - bx, want[1] - by, want[2], want[3])
+                try:
+                    kept = orbit['fits'].get((w, hh)) or (load_settings().get('tc_map_fit') or {}).get(size_)
+                    kept = (kept[0] - bx, kept[1] - by, kept[2], kept[3]) if kept else None
+                except Exception: kept = None
+                if kept and not minimap_fit_ok(kept, want):
+                    if not seen.get('bad'): log('tc ring: the spot kept for the map at %s was wrong, not using it' % size_)
+                    seen['bad'] = True; kept = None
+                (cx, cy, a, b), how, sure = minimap_find(bgr, np, want, kept)
+                if not sure and attempt < 3: continue            # give its edges a moment to show first
                 m = (np.abs(bgr - np.array([col[2], col[1], col[0]], dtype=np.int16)).sum(axis=2) <= 34)
                 ys, xs = np.mgrid[0:gh, 0:gw]
                 m &= (np.abs(xs - cx) / a + np.abs(ys - cy) / b) <= 0.97       # inside the map, not beside it
@@ -10423,6 +10490,16 @@ def main():
                             # minimap styles the TC isn't drawn any bigger than them, so no snapping
                             px, py = float(xs[comp].mean()), float(ys[comp].mean())
                             tc_how = 'ground you can see' + (' (teammate next door)' if mate_px >= 8 else '')
+                if sure:
+                    # your start was in it, so it really was the map: kept for a game where its edges don't show
+                    fit_ = tuple(round(float(v_), 1) for v_ in (cx + bx, cy + by, a, b))
+                    orbit['fits'][(w, hh)] = fit_
+                    try:
+                        c_ = load_settings(); fs_ = c_.get('tc_map_fit')
+                        fs_ = dict(fs_) if isinstance(fs_, dict) else {}
+                        if fs_.get(size_) != list(fit_):
+                            fs_[size_] = list(fit_); c_['tc_map_fit'] = fs_; save_settings(c_)
+                    except Exception: pass
                 k = ((px - cx) / a) ** 2 + ((py - cy) / b) ** 2
                 k = k ** 0.5
                 # Same distance out as you, unless the map script says starts vary (Arabia 1v1: each
