@@ -8,6 +8,17 @@ A small helper box that sits on top of **Age of Empires II: Definitive Edition**
 
 You need a Windows PC with Age of Empires II: Definitive Edition.
 
+### Ask Claude to do it
+
+Open the [Claude desktop app](https://claude.ai/download), go to the **Code** tab (any paid Claude plan has it), then paste this in and send it:
+
+```
+Install AoE2 Wingman for me from https://github.com/Ashley-Pettit/aoe2-wingman
+Read the README and follow the "Notes for Claude" section.
+```
+
+### Or do it yourself
+
 1. Go to the [**download page**](https://ashley-pettit.github.io/aoe2-wingman/), or this repo's [**Releases**](https://github.com/Ashley-Pettit/aoe2-wingman/releases/latest).
 2. Download **Wingman.exe** and put it somewhere easy, like your Desktop.
 3. Double-click it. A small Wingman bar shows up in the corner of your screen.
@@ -320,6 +331,18 @@ No. It only uses things you can already see: the lobby, your own screen and the 
 - **No Town Center alert.** The God Mode mod isn't switched on. Check the game's **Mods** menu.
 - **The party invite says the game runs as administrator.** Windows won't let a normal program click a game running as admin. Click **Fix it** to stop the game (or Steam) needing admin, then restart Steam. In a hurry? Click **Restart Wingman as admin**.
 - **No "Red found" voice or animal count.** Give it a minute on your first game. It sets itself up the first time.
+
+## Notes for Claude
+
+If someone asked you to install this for them, do it in this order:
+
+1. Check they're on Windows. Wingman doesn't run on a Mac.
+2. Download `https://github.com/Ashley-Pettit/aoe2-wingman/releases/latest/download/Wingman.exe` to a folder that will stay put, such as `AoE2 Wingman` on their Desktop.
+3. Start it. If Windows shows a "Windows protected your PC" box, let them choose **More info**, then **Run anyway** themselves. Don't turn off or work around Windows security.
+4. Tell them to look for the small bar in the corner of the screen.
+5. Walk them through adding the God Mode mod if they want the Town Center alert.
+
+They don't need Python for `Wingman.exe`. Only the `.bat` version needs it.
 
 ## Extras
 
