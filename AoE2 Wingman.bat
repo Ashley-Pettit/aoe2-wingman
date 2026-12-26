@@ -12,7 +12,7 @@
 # Opponent openings: looks up your opponent's recent public games and reads how they opened in each.
 import os, sys, re, json, glob, time, zlib, struct, collections, threading, difflib, tempfile, io, shutil, math
 
-VERSION = 'v232'
+VERSION = 'v233'
 FROZEN = bool(getattr(sys, 'frozen', False))   # the Wingman.exe build: everything bundled, no pip, no .bat
 
 def clean_env():
@@ -1224,6 +1224,7 @@ def called_over_too_soon(st, f, now=None):
 # Reads the game's own random-map script (the same file the lobby uses) and works out how many relics
 # it places for this map size and player count. Nothing is read from the running game.
 RMS_CACHE = {}
+RMS_TC = {}                      # script file -> does it put a Town Centre down
 SIZE_NAMES = [(80, 'MINI'), (120, 'TINY'), (144, 'SMALL'), (168, 'MEDIUM'), (200, 'NORMAL'), (220, 'LARGE'),
               (240, 'HUGE'), (252, 'GIANT'), (276, 'MASSIVE'), (300, 'ENORMOUS'), (320, 'COLOSSAL'),
               (360, 'INCREDIBLE'), (400, 'MONSTROUS'), (480, 'LUDICROUS')]
@@ -1266,6 +1267,9 @@ class _Eval:
         self.cur = ''
         self.depth = 0
         self.circle = None           # (radius %, spread %) the script places player lands at
+        self.base = None             # base_size of the player lands: a start is never closer to the map's edge than this
+        self.tc = False              # one of the files it ran puts a Town Centre down...
+        self.lost = False            # ...or might have, but couldn't be read
         self.in_pl = False
 
     def val(self, toks, i):                       # read a number / const / (expression) / rnd(a,b)
@@ -1287,9 +1291,11 @@ class _Eval:
 
     def run(self, path):
         toks = rms_tokens(path)
-        if toks is None or self.depth > 12: return
+        if toks is None or self.depth > 12: self.lost = True; return
         self.depth += 1
         prev_file, self.cur = self.cur, os.path.basename(path).lower()
+        if path not in RMS_TC: RMS_TC[path] = self.cur not in ('random_map.def', 'constants.inc') and 'TOWN_CENTER' in toks
+        self.tc = self.tc or RMS_TC[path]
         stack = []            # each entry: [active_now, taken_already, parent_active]
         rstack = []           # random blocks: [roll, cum, chosen, parent_active]
         active = True
@@ -1340,6 +1346,8 @@ class _Eval:
                 sp_ = 0
                 if i < n and re.match(r'^(\(|rnd\(|-?[0-9])', toks[i]): sp_, i = self.val(toks, i)
                 self.circle = (r_, sp_); continue
+            if self.in_pl and tl == 'base_size':
+                self.base, i = self.val(toks, i + 1); continue
             if tl == 'create_object':
                 nm = toks[i + 1]
                 obj = dict(name=nm, oid=self.consts.get(nm), n=1, groups=None, pscale=False, mscale=False, gaia=False, every=False, maxd=None, file=self.cur)
@@ -1374,24 +1382,62 @@ class _Eval:
         self.depth -= 1
         self.cur = prev_file
 
-RING_IN_TILES = 3      # the TC ring sits this far inside where their TC would be, so it warns you first
+# ---------------------------------------------------------------- the ring: where their Town Centre could be
+# Checked against the real starts in 135 recorded games on 26 maps. Where the script says how far out starts are, it's
+# right to about half a tile. In the 115 1v1s they were never more than 79 degrees off straight across the map from you.
+RING_SIDE = 85         # 1v1: degrees either side of straight across that the ring covers
+RING_VARIES = 2.5      # starts that vary by more than this (% of the map's width) get dotted limits as well
 
 def circle_facts(inst, script, size, players):
-    """How far from the middle the map script puts each player: (low %, high %, spread %) from its
-    circle_radius, or None when it doesn't say. Spread 0 means every player is the same distance out."""
+    """Where the map script puts each player: (low %, high %, spread %, margin), or None when it doesn't say.
+    How far out from the middle starts are, as a share of the map's width; how much that varies from one player to
+    the next (0: all the same); and how many tiles in from the edge of the map they are always kept. 'no tc' when
+    the script gives nobody a Town Centre to start with (Nomad)."""
     import random
     if not (inst and script and size): return None
     folder = os.path.join(inst, 'resources', '_common', 'drs', 'gamedata_x2')
     path = os.path.join(folder, script)
     if rms_tokens(path) is None: return None
-    rads, spread = [], 0
+    rads, spread, margin, tcs = [], 0, [], 0
     for k in range(12):
         e = _Eval(folder, size, max(1, players), random.Random(k))
         e.run(os.path.join(folder, 'random_map.def'))
         e.run(path)
-        if not e.circle: return None
-        rads.append(float(e.circle[0])); spread = max(spread, float(e.circle[1] or 0))
-    return (min(rads), max(rads), spread)
+        tcs += 'NOMAD_START' not in e.defs and (e.tc or e.lost)
+        margin.append(float(e.base if e.base is not None else 3))
+        if e.circle: rads.append(float(e.circle[0])); spread = max(spread, float(e.circle[1] or 0))
+        elif k >= 3: break                          # no distance in it: no need to keep asking
+    if not tcs: return 'no tc'
+    if len(rads) < 12: return None
+    return (min(rads), max(rads), spread, min(margin))
+
+def ring_point(deg, out, tiles, margin=0):
+    """The spot `out` tiles from the middle of the map, `deg` round it as the minimap shows it (0 is right, 90 is
+    down), as shares of the minimap's half width and half height. A start that would be within `margin` tiles of
+    the edge of the map is moved straight in from it, so there the ring has flat sides."""
+    t = math.radians(deg); most = tiles / 2.0 - margin
+    x = max(-most, min(most, (math.cos(t) - math.sin(t)) * out / 2 ** 0.5))
+    y = max(-most, min(most, (math.cos(t) + math.sin(t)) * out / 2 ** 0.5))
+    return (x + y) / tiles, (y - x) / tiles
+
+def ring_distance(u, v, tiles, circle, slack=2.5):
+    """How far out from the middle their Town Centre will be, in tiles: (likeliest, nearest, furthest, margin, how).
+    (u, v) is yours, as shares of the minimap's half width and half height. how is 'script' when the map's script
+    says (yours only has to agree with it, to within slack % of the map's width), 'yours' when it's the same
+    distance out as you, and 'rough' when it's that but nothing says their distance is the same."""
+    x, y = (u - v) / 2.0 * tiles, (u + v) / 2.0 * tiles
+    own = math.hypot(x, y)
+    if not isinstance(circle, tuple): return own, own, own, 0, 'rough'
+    lo, hi, spread, margin = circle
+    one = tiles / 100.0
+    # yours, before being kept off the edge of the map: right at the margin it could have been any distance further out
+    mine = (own / one, 100.0 if max(abs(x), abs(y)) > tiles / 2.0 - margin - 1.5 else own / one)
+    # A script can draw one distance for the whole game and then vary each player round it: yours narrows down the draw
+    a, b = max(lo, mine[0] - spread), min(hi, mine[1] + spread)
+    if a > b and hi - lo <= 3 and mine[0] - spread - slack <= hi and mine[1] + spread + slack >= lo:
+        a = b = hi if a > hi else lo                # out by a hair, from reading the minimap: the script knows better
+    if a > b: return own, own, own, margin, 'yours' if spread <= RING_VARIES else 'rough'
+    return (a + b) / 2.0 * one, (a - spread) * one, (b + spread) * one, margin, 'script'
 
 def script_facts(inst, script, size, players):
     """Relics and your starting herd, worked out from the map script. Values are (min, max) or None."""
@@ -3855,6 +3901,90 @@ def minimap_expected(cw, ch):
     if not boxes: return None
     x, y, w, h = boxes[1] or boxes[0]
     return x + w / 2.0, y + h / 2.0, w / 2.0 * 0.985, h / 2.0 * 0.98     # drawn a hair inside its box
+
+def minimap_true(fit, tiles):
+    """From the map as it shows on the minimap to the map as the game measures it: (cx, cy, a, b). The outermost
+    tile along each side isn't drawn, so what shows is two tiles short of the whole map, and things are drawn a hair
+    lower than that would put them. (Measured off the gold, woods and Town Centre of a recorded game.)"""
+    cx, cy, a, b = fit[:4]
+    k = tiles / (tiles - 2.0)
+    return cx, cy + 0.0095 * b, a * k, b * k
+
+GROUND = 40            # the darkest ground on the minimap is about 80 at its brightest. Unexplored is black, or up
+                       # to 20 with one of the game's see-through boxes over it (the tip while you place a building)
+TC_SIGHT = 8.0         # how far a Town Centre sees at the start, in tiles from its middle
+KOREANS = 18           # the civ's number: their villagers see about that far as well
+
+def _spread(np, m, r=1, every=False):
+    """Each pixel along with those up to r away on every side: is any of them set, or are they all."""
+    n = 2 * r + 1
+    ii = np.pad(np.pad(m, r).astype(np.int32).cumsum(0).cumsum(1), ((1, 0), (1, 0)))
+    s = ii[n:, n:] - ii[:-n, n:] - ii[n:, :-n] + ii[:-n, :-n]
+    return s == n * n if every else s > 0
+
+def minimap_camera(bgr, np, fit):
+    """The camera's box on the minimap, from its white outline: (left, top, right, bottom), or None."""
+    cx, cy, a, b = fit
+    ys, xs = np.mgrid[0:bgr.shape[0], 0:bgr.shape[1]]
+    wh = (bgr.min(axis=2) > 200) & ((np.abs(xs - cx) / a + np.abs(ys - cy) / b) <= 1.0)
+    rows, cols = np.nonzero(wh.sum(axis=1) >= 15)[0], np.nonzero(wh.sum(axis=0) >= 8)[0]
+    if len(rows) < 2 or len(cols) < 2: return None
+    t, d, l, r = int(rows.min()), int(rows.max()), int(cols.min()), int(cols.max())
+    return (l, t, r, d) if 15 <= r - l <= a and 8 <= d - t <= b and 1.1 < (r - l) / float(max(d - t, 1)) < 3.0 else None
+
+def own_tc(bgr, np, fit, tiles, col, look=None, far_villagers=False):
+    """Your Town Centre on the minimap at the start: (x, y, how much of its circle shows), or None.
+    The minimap draws it as a dot no bigger than a villager's, so its size gives nothing away. But it sees 8 tiles
+    all round, twice as far as they do: it's the one dot of yours with 8 clear tiles on every side, and for a good
+    part of the way round what you can see stops exactly 8 tiles from it. (None of it shows, 0, when you can see
+    further than that all round, behind walls say: then it's the clear dot nearest where the camera opened.)
+    fit is the whole map (minimap_true), col your colour as (r, g, b), look the middle of the camera's box."""
+    cx, cy, a, b = fit
+    gh, gw = bgr.shape[:2]
+    ys, xs = np.mgrid[0:gh, 0:gw]
+    T = tiles / 2 ** 0.5
+    X, Y = (xs - cx) / a * T, (ys - cy) / b * T                 # distances between these are in tiles
+    on_map = (np.abs(X) + np.abs(Y)) <= T * (1 - 3.0 / tiles)
+    bright = bgr.max(axis=2) >= GROUND
+    lit = _spread(np, _spread(np, bright, 1, True))              # thin lines go (the camera's box, a tip's edge)...
+    black = _spread(np, _spread(np, ~lit, 2, True), 2) & ~lit & on_map       # ...and specks of black in seen ground
+    ry, rx = np.nonzero(black & _spread(np, lit & on_map))       # the rim: where what you can see stops
+    pale = bgr.min(axis=2) > 200                                 # what you have selected turns white
+    mine = (np.abs(bgr - np.array([col[2], col[1], col[0]], dtype=np.int16)).sum(axis=2) <= 34)
+    mine = (mine | (pale & _spread(np, _spread(np, pale, 1, True)))) & on_map
+    k = max(2, int(round(a / 75.0)))                             # a dot is a little bigger than this
+    ii = np.pad(mine.astype(np.int32).cumsum(0).cumsum(1), ((1, 0), (1, 0)))
+    ty, tx = np.nonzero((ii[k:, k:] - ii[:-k, k:] - ii[k:, :-k] + ii[:-k, :-k]) == k * k)
+    if not len(tx): return None
+    px, py = tx + (k - 1) / 2.0, ty + (k - 1) / 2.0             # every spot that could be the middle of a dot
+    PX, PY = (px - cx) / a * T, (py - cy) / b * T
+    # how far the rim is from each of them, in 36 directions
+    n, step = 36, T / b
+    dx, dy = X[ry, rx][None, :] - PX[:, None], Y[ry, rx][None, :] - PY[:, None]
+    far = np.hypot(dx, dy); way = (np.arctan2(dy, dx) / (2 * math.pi) * n).astype(int) % n
+    rim = np.stack([np.where(way == w, far, 99.0).min(axis=1) for w in range(n)], axis=1)
+    want, slack = TC_SIGHT + 0.4 * step, 0.35 + 0.5 * step       # a pixel is most of a tile high
+    off = np.abs(rim - want); on = off <= slack
+    fits = on.sum(axis=1)
+    good = fits - 3.0 * np.where(on, off, 0).sum(axis=1) / np.maximum(fits, 1) / slack
+    clear = rim.min(axis=1) >= want - slack - 0.35
+    ok = clear & (fits >= 5)
+    if look is None: look = float(xs[mine].mean()), float(ys[mine].mean())
+    by_look = np.hypot(PX - (look[0] - cx) / a * T, PY - (look[1] - cy) / b * T)
+    if not ok.any(): ok, far_villagers = clear, True
+    while ok.any():
+        j = np.nonzero(ok)[0]
+        i = j[int(good[j].argmax())]
+        if far_villagers:
+            # a Korean villager sees about as far as a Town Centre, so there it's the one the camera opened on
+            i = j[int(by_look[j].argmin())]
+            j = j[np.hypot(PX[j] - PX[i], PY[j] - PY[i]) <= 1.5]; i = j[int(good[j].argmax())]
+        disc = np.hypot(X - PX[i], Y - PY[i]) <= TC_SIGHT - 0.8
+        if bright[disc & on_map].mean() >= 0.93:                 # ground all round it, not writing over the map
+            near = ok & (np.hypot(PX - PX[i], PY - PY[i]) <= 1.0) & (good >= good[i] - 2)
+            return float(px[near].mean()), float(py[near].mean()), int(fits[i]) / float(n) if fits[i] >= 5 else 0.0
+        ok = ok & (np.hypot(PX - PX[i], PY - PY[i]) > 2.0)
+    return None
 
 # ---------------------------------------------------------------- score check: is this game gone?
 # Reads the score list the game draws in the corner of your own screen ('Name: 1234/5678', which is
@@ -6721,6 +6851,7 @@ class ScoutWatcher(threading.Thread):
     BAND, WORDS = 18, 30   # this many pixels of one colour within a strip this tall is a line of writing
     WIDE, TOP = 70, 0.4    # ...or, across the top of the map where the messages run on: this wide, this far down
     EARLY = 15             # seconds: a building's worth of colour this soon was on the map from the start
+    GLASS = set()          # windows of ours to read straight through: thin lines over the map, in no player's colour
 
     def __init__(self, notify):
         super().__init__(daemon=True)
@@ -6794,7 +6925,7 @@ class ScoutWatcher(threading.Thread):
         mine, out = os.getpid(), []
         proto = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
         def cb(h, l):
-            if u.IsWindowVisible(h):
+            if u.IsWindowVisible(h) and h not in ScoutWatcher.GLASS:
                 pid = wintypes.DWORD(); u.GetWindowThreadProcessId(h, ctypes.byref(pid))
                 if pid.value == mine:
                     aff = wintypes.DWORD(0)
@@ -10266,53 +10397,67 @@ def main():
         score_line.config(text=''); score_line.grid_remove()
 
     # ---- beta: where their Town Centre could be, as a ring on your minimap
-    # On the usual maps every player starts the same distance from the middle of the map. So once
-    # your own Town Centre is on the minimap (it is, from the first second), a ring through it round
-    # the middle of the map shows every spot their Town Centre could be. Nothing about them is read:
-    # only your own start and the shape of the map, which you already know. Like the TC Map Orbit mod.
+    # The map's own script says how far from the middle of the map everyone starts, and players go round
+    # it evenly spaced. So the map you're on and your own Town Centre (it's on the minimap from the first
+    # second) are enough to draw every spot theirs could be. Nothing about them is read: only your own
+    # start and the rules of the map, which you already know. Where the script doesn't say, the ring goes
+    # the same distance out as you. Like the TC Map Orbit mod.
     orbit = {'win': None, 'game': None, 'box': None, 'searching': None, 'done': None,
              'fits': {}, 'fit': None, 'snap': 0}
     ORBIT_KEY = '#010203'
+    ORBIT_EDGE = '#1a1206'                                  # a dark edge so it reads on any ground
+    ORBIT_LOOK = {                                          # width, colour, pixels a piece, pieces drawn, then left out
+        'line': (2, '#f2e2a8', 6, 1, 0),                    # solid: this far out
+        'rough': (2, '#f2e2a8', 5, 2, 1),                   # dashed: the map doesn't say, so it's only a guess off yours
+        'limit': (2, '#c9b47c', 2, 1, 3)}                   # dotted: the nearest and furthest they can be
     def orbit_off():
         w_ = orbit.get('win'); orbit['win'] = None; orbit['game'] = None
-        orbit['canvas'] = None; orbit['segs'] = []; orbit['hid'] = set()
+        orbit['canvas'] = None; orbit['segs'] = []; orbit['hid'] = set(); orbit['going'] = set()
+        ScoutWatcher.GLASS.clear()
         if w_ is not None:
             try: w_.destroy()
             except tk.TclError: pass
-    def orbit_show(box, cx, cy, a, b, k, arc=None):
-        """Draw the ring: an ellipse on the minimap's diamond, through your Town Centre. arc is
-        (from, length) in degrees round the map: in team games only the enemy's side is drawn."""
+    def orbit_show(box, fit, tiles, lines, arc=None):
+        """Draw the ring on the minimap. lines: [(tiles out from the middle, margin, look)], see ring_point and
+        ORBIT_LOOK. arc is (from, length) in degrees round the map: only the enemy's side of it is drawn."""
         orbit_off()
         bx, by, bw, bh = box
+        cx, cy, a, b = fit
         try:
             w_ = tk.Toplevel(root); w_.overrideredirect(True); w_.attributes('-topmost', True)
             try: w_.attributes('-transparentcolor', ORBIT_KEY)
             except tk.TclError: w_.destroy(); return
             w_.geometry('%dx%d+%d+%d' % (bw, bh, bx, by))
             c_ = tk.Canvas(w_, width=bw, height=bh, bg=ORBIT_KEY, highlightthickness=0); c_.pack()
-            ra, rb = a * k, b * k
             # drawn in short pieces so each piece can go once you've explored the ground under it:
             # their TC can't be anywhere you've already seen
-            import math
-            n_ = max(48, int(2 * math.pi * ((ra * ra + rb * rb) / 2.0) ** 0.5 / 6))
-            n_ += n_ % 2
-            pts_ = [(cx + ra * math.cos(2 * math.pi * i / n_), cy + rb * math.sin(2 * math.pi * i / n_)) for i in range(n_ + 1)]
-            segs_ = []; off_ = set()
-            for i in range(n_):
-                (x1, y1), (x2, y2) = pts_[i], pts_[i + 1]
-                if arc and (360.0 * (i + 0.5) / n_ - arc[0]) % 360.0 > arc[1]:
-                    segs_.append(([], (0, 0), (0, 0))); off_.add(i); continue    # your team's side: not drawn
-                ids_ = [c_.create_line(x1, y1, x2, y2, fill='#1a1206', width=4, capstyle='round')]   # a dark edge so it reads on any ground
-                ids_.append(c_.create_line(x1, y1, x2, y2, fill='#f2e2a8', width=2, capstyle='round'))   # solid
-                # where to look for explored ground: just inside and just outside this piece, not
-                # under it, since the ring itself now shows up in screen grabs (and screenshots)
-                tm_ = 2 * math.pi * (i + 0.5) / n_
-                mx_, my_ = cx + ra * math.cos(tm_), cy + rb * math.sin(tm_)
-                nx_, ny_ = math.cos(tm_) / max(ra, 1), math.sin(tm_) / max(rb, 1)
-                nl_ = (nx_ * nx_ + ny_ * ny_) ** 0.5 or 1
-                nx_, ny_ = nx_ / nl_ * 5, ny_ / nl_ * 5
-                segs_.append((ids_, (mx_ - nx_, my_ - ny_), (mx_ + nx_, my_ + ny_)))
-            orbit['canvas'] = c_; orbit['segs'] = segs_; orbit['hid'] = off_
+            segs_ = []
+            turn0, turn = arc or (0.0, 360.0)
+            for out, margin, look in lines:
+                wide, colour, length, on_, gap_ = ORBIT_LOOK[look]
+                pts_, run_ = [], [0.0]
+                for i in range(721):
+                    u, v = ring_point(turn0 + turn * i / 720.0, out, tiles, margin)
+                    pts_.append((cx + a * u, cy + b * v))
+                    if i: run_.append(run_[-1] + math.hypot(pts_[i][0] - pts_[i - 1][0], pts_[i][1] - pts_[i - 1][1]))
+                # even pieces: the minimap is twice as wide as it's high, so even turns wouldn't be
+                n_ = max(12, int(run_[-1] / length)); cut_, j = [], 0
+                for i in range(n_ + 1):
+                    while j < 720 and run_[j] < run_[-1] * i / n_: j += 1
+                    cut_.append(pts_[j])
+                for i in range(n_):
+                    if i % (on_ + gap_) >= on_: continue
+                    (x1, y1), (x2, y2) = cut_[i], cut_[i + 1]
+                    ids_ = [c_.create_line(x1, y1, x2, y2, fill=colour, width=wide, capstyle='round')]
+                    if look != 'limit':
+                        ids_.append(c_.create_line(x1, y1, x2, y2, fill=ORBIT_EDGE, width=wide + 2, capstyle='round'))
+                        c_.tag_lower(ids_[1])                       # under every piece, not just its own
+                    # where to look for explored ground: just inside and just outside this piece, not
+                    # under it, since the ring itself shows up in screen grabs (and screenshots)
+                    l_ = math.hypot(x2 - x1, y2 - y1) or 1
+                    mx_, my_, nx_, ny_ = (x1 + x2) / 2.0, (y1 + y2) / 2.0, (y2 - y1) / l_ * 5, (x1 - x2) / l_ * 5
+                    segs_.append((ids_, (mx_ - nx_, my_ - ny_), (mx_ + nx_, my_ + ny_), (x1, y1, x2, y2), colour, wide))
+            orbit['canvas'] = c_; orbit['segs'] = segs_; orbit['hid'] = set()
             w_.update_idletasks()
             try:
                 import ctypes
@@ -10320,6 +10465,7 @@ def main():
                 h_ = u_.GetParent(w_.winfo_id()) or w_.winfo_id()
                 u_.SetWindowLongW(h_, -20, u_.GetWindowLongW(h_, -20) | 0x20 | 0x80 | 0x08000000 | 0x80000)
                 # left visible to screenshots, so you can show it; Wingman's own reads look beside it
+                ScoutWatcher.GLASS.add(h_)                        # and the opponent callouts look through it
             except Exception:
                 pass
             orbit['win'] = w_; orbit['game'] = st.get('last')
@@ -10340,6 +10486,9 @@ def main():
         for ci in allies:
             col = cols.get(ci)
             if not col: return None
+            tc_ = own_tc(bgr, np, (cx, cy, a, b), st.get('map_tiles') or 120, col)
+            if tc_: team.append(ang(tc_[0], tc_[1])); continue
+            # its circle can't be made out: go by where there's most of their colour
             m = (np.abs(bgr.astype(np.int16) - np.array([col[2], col[1], col[0]], dtype=np.int16)).sum(axis=2) <= 34) & inner_
             if int(m.sum()) < 8:
                 log('tc ring: teammate colour %s not on the minimap yet, so the whole ring' % ci); return None
@@ -10349,6 +10498,9 @@ def main():
             sy, sx = np.nonzero(m[max(0, ty - w_):ty + 2 * w_, max(0, tx - w_):tx + 2 * w_])
             ax_, ay_ = max(0, tx - w_) + sx.mean(), max(0, ty - w_) + sy.mean()
             if ((ax_ - cx) / a) ** 2 + ((ay_ - cy) / b) ** 2 < 0.01: return None    # right in the middle: no angle
+            r_ = max(3, w_ // 3); q_ = bgr[max(0, int(ay_) - r_):int(ay_) + r_ + 1, max(0, int(ax_) - r_):int(ax_) + r_ + 1]
+            if (q_.max(axis=2) >= GROUND).mean() < 0.7:             # the game's tips are yellow, a player's colour as well
+                log('tc ring: teammate colour %s is only writing over the map so far, so the whole ring' % ci); return None
             team.append(ang(ax_, ay_))
         step = 360.0 / n_pl
         t_ = sorted(team)
@@ -10378,6 +10530,8 @@ def main():
             import numpy as np
             col = minimap_colours().get(colour_idx)
             if not col: log('tc ring: no minimap colour for you'); return
+            if st.get('circle') == 'no tc': log('tc ring: nobody starts with a Town Centre on this map, so no ring'); return
+            tiles_ = st.get('map_tiles') or 120
             grab = _grabber()
             # not on the loading screen: it has a little map and plenty of gold and black of its own
             for _w in range(600):
@@ -10411,8 +10565,21 @@ def main():
                 if kept and not minimap_fit_ok(kept, want):
                     if not seen.get('bad'): log('tc ring: the spot kept for the map at %s was wrong, not using it' % size_)
                     seen['bad'] = True; kept = None
-                (cx, cy, a, b), how, sure = minimap_find(bgr, np, want, kept)
-                if not sure and attempt < 3: continue            # give its edges a moment to show first
+                shown_, how, sure = minimap_find(bgr, np, want, kept)
+                cx, cy, a, b = minimap_true(shown_, tiles_)      # the whole map, its hidden edge and all
+                # Your Town Centre, from the circle of ground only it can see. It never moves, and the first look
+                # is the best one, before your units have wandered: the clearest look so far is the one that counts
+                # (the first clear one for Koreans, whose villagers could pass for it once they spread out)
+                cam_ = minimap_camera(bgr, np, (cx, cy, a, b))
+                cam_c = ((cam_[0] + cam_[2]) / 2.0, (cam_[1] + cam_[3]) / 2.0) if cam_ else None
+                far_ = st.get('my_civ') == KOREANS
+                tc_, had_ = own_tc(bgr, np, (cx, cy, a, b), tiles_, col, cam_c, far_), seen.get('tc')
+                if tc_ and (not had_ or tc_[2] > had_[2] and not (far_ and had_[2])): seen['tc'] = tc_
+                if not (sure and seen.get('tc') and seen['tc'][2]) and attempt < 3: continue     # give both a moment to show
+                if not seen.get('tc') and not (isinstance(st.get('circle'), tuple) and st['circle'][1] - st['circle'][0] <= 3):
+                    # no Town Centre in sight and nothing else to say how far out the ring goes
+                    if attempt < 8: continue
+                    log('tc ring: no Town Centre of yours on the minimap, so no ring'); return
                 m = (np.abs(bgr - np.array([col[2], col[1], col[0]], dtype=np.int16)).sum(axis=2) <= 34)
                 ys, xs = np.mgrid[0:gh, 0:gw]
                 m &= (np.abs(xs - cx) / a + np.abs(ys - cy) / b) <= 0.97       # inside the map, not beside it
@@ -10420,37 +10587,28 @@ def main():
                     seen['few'] += 1
                     if seen['few'] == 3: log('tc ring: only %d pixels in your colour %s on the minimap so far' % (int(m.sum()), col))
                     continue
-                # Your Town Centre. The game opens with the camera on it, and the minimap draws the
-                # camera as a white box, so look inside that box (if your colour is in it, in case
-                # you have already looked away). Then the most solid block of your colour there:
-                # the TC is your biggest building; villagers are dots and walls (Arena) thin lines.
+                # And roughly, for when that circle can't be made out. The game opens with the camera on your
+                # TC, and the minimap draws the camera as a white box, so look inside that box (if your colour
+                # is in it, in case you have already looked away), for the most solid block of your colour.
                 tc_how = 'colour'
-                inside_ = (np.abs(xs - cx) / a + np.abs(ys - cy) / b) <= 1.0
-                # Best of all at the start: the only ground you have seen is what your TC, villagers
-                # and scout can see, and the TC sees furthest, so it sits in the middle of that
-                # patch.
+                # Better, at the start: the only ground you have seen is what your TC, villagers and
+                # scout can see, and the TC sees furthest, so it sits about in the middle of that patch.
                 # (Not the game's own rings or the camera box: gold and white aren't ground.)
                 inner_ = (np.abs(xs - cx) / a + np.abs(ys - cy) / b) <= 0.97
                 Bc, Gc, Rc = bgr[:, :, 0], bgr[:, :, 1], bgr[:, :, 2]
                 goldish = (Rc > 150) & (Gc * 100 > Rc * 65) & (Gc * 100 < Rc * 90) & (Bc < 110)   # not orange or yellow players
-                seen_ = inner_ & (bgr.max(axis=2) >= 14) & ~goldish & ~(bgr.min(axis=2) > 200)
+                seen_ = inner_ & (bgr.max(axis=2) >= GROUND) & ~goldish & ~(bgr.min(axis=2) > 200)
                 r_ = max(2, int(round(a / 75.0)))                   # shave the edges off: thin lines (rings,
                 pad_ = np.pad(seen_, r_); core_ = np.ones_like(seen_)  # tracks) go, the patch stays
                 for dy_ in range(-r_, r_ + 1):
                     for dx_ in range(-r_, r_ + 1):
                         core_ &= pad_[r_ + dy_:r_ + dy_ + gh, r_ + dx_:r_ + dx_ + gw]
-                wh = (bgr.min(axis=2) > 200) & inside_
-                mm = m; cam_c = None
-                rows_ = np.nonzero(wh.sum(axis=1) >= 15)[0]; cols_ = np.nonzero(wh.sum(axis=0) >= 8)[0]
-                if len(rows_) >= 2 and len(cols_) >= 2:
-                    t_, b_, l_, r_ = rows_.min(), rows_.max(), cols_.min(), cols_.max()
-                    vw, vh = r_ - l_, b_ - t_
-                    if 15 <= vw <= a and 8 <= vh <= b and 1.1 < vw / float(max(vh, 1)) < 3.0 \
-                            and int(m[t_:b_ + 1, l_:r_ + 1].sum()) >= 8:
-                        keep = np.zeros_like(m)
-                        keep[max(0, t_ - 3):b_ + 4, max(0, l_ - 3):r_ + 4] = True
-                        mm = m & keep; tc_how = 'camera'
-                        cam_c = ((l_ + r_) / 2.0, (t_ + b_) / 2.0)   # the game opens with the camera on your TC
+                mm = m
+                if cam_ and int(m[cam_[1]:cam_[3] + 1, cam_[0]:cam_[2] + 1].sum()) >= 8:
+                    keep = np.zeros_like(m)
+                    keep[max(0, cam_[1] - 3):cam_[3] + 4, max(0, cam_[0] - 3):cam_[2] + 4] = True
+                    mm = m & keep; tc_how = 'camera'
+                else: cam_c = None
                 w_ = max(3, int(round(a / 32.0)))                   # about the size a TC is drawn
                 ii = np.pad(mm.astype(np.int32).cumsum(0).cumsum(1), ((1, 0), (1, 0)))
                 box_sum = ii[w_:, w_:] - ii[:-w_, w_:] - ii[w_:, :-w_] + ii[:-w_, :-w_]
@@ -10490,9 +10648,11 @@ def main():
                             # minimap styles the TC isn't drawn any bigger than them, so no snapping
                             px, py = float(xs[comp].mean()), float(ys[comp].mean())
                             tc_how = 'ground you can see' + (' (teammate next door)' if mate_px >= 8 else '')
+                tc_ = seen.get('tc')
+                if tc_: px, py, tc_how = tc_[0], tc_[1], 'circle it sees, %d%% of it showing' % (100 * tc_[2])
                 if sure:
                     # your start was in it, so it really was the map: kept for a game where its edges don't show
-                    fit_ = tuple(round(float(v_), 1) for v_ in (cx + bx, cy + by, a, b))
+                    fit_ = tuple(round(float(v_), 1) for v_ in (shown_[0] + bx, shown_[1] + by, shown_[2], shown_[3]))
                     orbit['fits'][(w, hh)] = fit_
                     try:
                         c_ = load_settings(); fs_ = c_.get('tc_map_fit')
@@ -10500,46 +10660,44 @@ def main():
                         if fs_.get(size_) != list(fit_):
                             fs_[size_] = list(fit_); c_['tc_map_fit'] = fs_; save_settings(c_)
                     except Exception: pass
-                k = ((px - cx) / a) ** 2 + ((py - cy) / b) ** 2
-                k = k ** 0.5
-                # Same distance out as you, unless the map script says starts vary (Arabia 1v1: each
-                # player 27-39% out). Then the ring goes at the script's usual distance instead, since
-                # where you landed says nothing about where they did.
-                circ_ = st.get('circle'); why_ = 'same distance out as you'
-                if circ_ and circ_[2] > 2:                          # a point or two either way: yours is still the best guide
-                    k_own = k
-                    k = (circ_[0] + circ_[1]) / 2.0 * (2 ** 0.5) / 100.0       # % of the map's width, as a share of the way to a corner
-                    reach_ = 2 * circ_[2] * (2 ** 0.5) / 100.0                # can't be further from yours than both spreads
-                    k = min(max(k, k_own - reach_), k_own + reach_)
-                    why_ = 'the map puts starts %g-%g%% out, you were %.2f' % (
-                        (circ_[0] + circ_[1]) / 2.0 - circ_[2], (circ_[0] + circ_[1]) / 2.0 + circ_[2], k_own)
-                # a touch further in, so heading out from the middle you cross the ring just before their TC
-                tiles_ = st.get('map_tiles') or 120
-                k -= RING_IN_TILES / (tiles_ * (2 ** 0.5) / 2.0)           # centre to corner is half the diagonal
-                why_ += ', then %d tiles in for warning' % RING_IN_TILES
+                # How far out: what the map's script says, or the same as you when it doesn't
+                u_, v_ = (px - cx) / a, (py - cy) / b
+                best_, near_, far_, margin_, why_ = ring_distance(u_, v_, tiles_, st.get('circle'), 2.5 if tc_ and tc_[2] else 8)
+                if best_ < tiles_ * 0.07:
+                    log('tc ring: your start is right in the middle of the map, so no ring'); return
+                lines = [(best_, margin_, 'rough' if why_ == 'rough' else 'line')]
+                if far_ - near_ > 2 * RING_VARIES * tiles_ / 100.0:           # starts vary here (Arabia 1v1), so show by how much
+                    lines += [(near_, margin_, 'limit'), (far_, margin_, 'limit')]
+                # Which side: across the map from you in a 1v1, the gap your team leaves in a team game
+                arc_ = None
+                if (st.get('n_players') or 2) == 2:
+                    arc_ = ((math.degrees(math.atan2(v_, u_)) + 180 - RING_SIDE) % 360.0, 2.0 * RING_SIDE)
+                else:
+                    try: arc_ = orbit_team_arc(bgr, np, cx, cy, a, b, px, py, xs, ys)
+                    except Exception as e: log('tc ring: team side: %r' % (e,))
                 try:                                             # a picture of what it saw, to check it by
                     from PIL import Image, ImageDraw
                     im_ = Image.fromarray(np.ascontiguousarray(bgr[:, :, ::-1].astype(np.uint8)))
                     d_ = ImageDraw.Draw(im_)
-                    for kk_ in (k,):
-                        d_.ellipse((cx - a * kk_, cy - b * kk_, cx + a * kk_, cy + b * kk_), outline=(242, 226, 168))
+                    f_, l_ = arc_ or (0.0, 360.0)
+                    for out_, mar_, look_ in lines:
+                        q_ = [ring_point(f_ + l_ * i / 180.0, out_, tiles_, mar_) for i in range(181)]
+                        d_.line([(cx + a * p_[0], cy + b * p_[1]) for p_ in q_], fill=(201, 180, 124) if look_ == 'limit' else (242, 226, 168))
                     d_.polygon([(cx - a, cy), (cx, cy - b), (cx + a, cy), (cx, cy + b)], outline=(80, 160, 255))
                     d_.rectangle((px - 3, py - 3, px + 3, py + 3), outline=(255, 0, 255))
                     os.makedirs(TC_DEBUG, exist_ok=True)
                     im_.resize((im_.width * 2, im_.height * 2)).save(os.path.join(TC_DEBUG, 'tc_ring.png'))
                 except Exception as e:
                     log('tc ring picture: %r' % (e,))
-                if k < 0.1:
-                    log('tc ring: your start is right in the middle of the map, so no ring'); return
-                arc_ = None
-                try: arc_ = orbit_team_arc(bgr, np, cx, cy, a, b, px, py, xs, ys)
-                except Exception as e: log('tc ring: team side: %r' % (e,))
-                log('tc ring: your TC at %d,%d of the minimap (from the %s; box %d,%d %dx%d, map from the %s %d,%d %dx%d), ring %.2f of the way out (%s)'
-                    % (px, py, tc_how, x + bx, y + by, bw, bh, how, cx, cy, a, b, k, why_))
+                log('tc ring: your TC at %.1f,%.1f of the minimap (from the %s; box %d,%d %dx%d, map from the %s %.1f,%.1f %.1fx%.1f), %.1f tiles from the middle'
+                    % (px, py, tc_how, x + bx, y + by, bw, bh, how, cx, cy, a, b, math.hypot(u_, v_) * tiles_ / 2 ** 0.5))
+                log('tc ring: theirs %.1f tiles out%s (%s)' % (best_, ', %.1f to %.1f' % (near_, far_) if len(lines) > 1 else '', {
+                    'script': 'the map script: %s' % (st.get('circle'),), 'yours': 'same as you',
+                    'rough': "same as you, only a guess: the map script doesn't say"}[why_]))
                 def put():
                     if st.get('last') == game and load_settings().get('tc_orbit'):
-                        orbit_show((x + bx, y + by, bw, bh), cx, cy, a, b, k, arc_)
-                        orbit['fit'] = (x + bx, y + by, bw, bh, cx, cy, a, b, k)
+                        orbit_show((x + bx, y + by, bw, bh), (cx, cy, a, b), tiles_, lines, arc_)
+                        orbit['fit'] = (x + bx, y + by, bw, bh)
                         log('tc ring: drawn' if orbit.get('win') is not None else 'tc ring: could not draw it')
                 root.after(0, put)
                 return
@@ -10548,8 +10706,8 @@ def main():
         except Exception as e:
             log('tc ring: %r' % (e,))
     def orbit_explored():
-        """Off the main thread: which bits of the ring now sit on ground you've explored.
-        Unexplored minimap is pure black, so anything else under a piece means you've seen it."""
+        """Off the main thread: which bits of the ring now sit on ground you've explored. Unexplored
+        minimap is black, so ground beside a piece, two looks running, means you've seen it."""
         try:
             f = orbit.get('fit'); segs_ = orbit.get('segs') or []
             if not f or not segs_ or not ensure_numpy(): return
@@ -10557,16 +10715,22 @@ def main():
             X, Y, W, H = f[:4]
             raw, gw, gh = _grabber()((X, Y, W, H, 1))
             bgr = np.frombuffer(raw, dtype=np.uint8).reshape(gh, gw, 4)[:, :, :3]
-            seen_ = (bgr.max(axis=2) >= 14) & ~(bgr.min(axis=2) > 200)    # not black; not the camera box
-            new_ = []
-            for i, (_ids, pin, pout) in enumerate(segs_):
+            seen_ = (bgr.max(axis=2) >= GROUND) & ~(bgr.min(axis=2) > 200)    # not black; not the camera box
+            ours_ = np.zeros(seen_.shape, dtype=bool)                     # nor the ring's own lines
+            for c3_ in [ORBIT_EDGE] + [k_[1] for k_ in ORBIT_LOOK.values()]:
+                rgb_ = np.array([int(c3_[j:j + 2], 16) for j in (5, 3, 1)], dtype=np.int16)
+                ours_ |= np.abs(bgr.astype(np.int16) - rgb_).sum(axis=2) <= 24
+            now_ = set()
+            for i, seg_ in enumerate(segs_):
                 if i in orbit['hid']: continue
                 got, n9 = 0, 0
-                for (mx, my) in (pin, pout):
+                for (mx, my) in seg_[1:3]:
                     x0, y0 = int(round(mx)) - 1, int(round(my)) - 1
                     if x0 < 0 or y0 < 0 or x0 + 3 > gw or y0 + 3 > gh: continue
-                    got += int(seen_[y0:y0 + 3, x0:x0 + 3].sum()); n9 += 9
-                if n9 and got >= n9 * 2 // 3: new_.append(i)
+                    bare_ = ~ours_[y0:y0 + 3, x0:x0 + 3]
+                    got += int((seen_[y0:y0 + 3, x0:x0 + 3] & bare_).sum()); n9 += int(bare_.sum())
+                if n9 >= 6 and got >= n9 * 2 // 3: now_.add(i)
+            new_ = now_ & orbit.get('going', set()); orbit['going'] = now_
             if new_:
                 c_ = orbit.get('canvas')
                 def hide():
@@ -10582,26 +10746,20 @@ def main():
         finally:
             orbit['checking'] = False
     def orbit_snap():
-        """The ring can't be screenshotted (it stays out of captures), so every couple of minutes
-        Wingman saves its own picture: the minimap as it is now, with the ring drawn on."""
+        """Every couple of minutes Wingman saves a picture to check the ring by: the minimap as it is now,
+        with what's left of the ring drawn on."""
         try:
             f = orbit.get('fit')
             if not f or not ensure_numpy(): return
             import numpy as np
             from PIL import Image, ImageDraw
-            X, Y, W, H, cx, cy, a, b, k = f
+            X, Y, W, H = f
             raw, gw, gh = _grabber()((X, Y, W, H, 1))
             bgr = np.frombuffer(raw, dtype=np.uint8).reshape(gh, gw, 4)[:, :, :3]
             im_ = Image.fromarray(np.ascontiguousarray(bgr[:, :, ::-1]))
             d_ = ImageDraw.Draw(im_)
-            import math
-            segs_ = orbit.get('segs') or []
-            n_ = len(segs_) or 1
-            for i in range(n_):
-                if i in orbit.get('hid', ()): continue                  # only what's still showing
-                t1, t2 = 2 * math.pi * i / n_, 2 * math.pi * (i + 1) / n_
-                d_.line((cx + a * k * math.cos(t1), cy + b * k * math.sin(t1), cx + a * k * math.cos(t2), cy + b * k * math.sin(t2)),
-                        fill=(242, 226, 168), width=2)
+            for i, seg_ in enumerate(orbit.get('segs') or []):
+                if i not in orbit.get('hid', ()): d_.line(seg_[3], fill=seg_[4], width=seg_[5])      # only what's still showing
             os.makedirs(TC_DEBUG, exist_ok=True)
             im_.resize((im_.width * 2, im_.height * 2)).save(os.path.join(TC_DEBUG, 'tc_ring_now.png'))
         except Exception as e:
@@ -12889,8 +13047,8 @@ def main():
         Check(outer, text="Ring on the minimap where their TC could be", variable=orb_on, fg=TXT, bg=INK,
               selectcolor=PANEL, activebackground=INK, activeforeground=GOLDD,
               font=F_SMALL, anchor='w', highlightthickness=0).pack(fill='x')
-        tk.Label(outer, text='Where their TC is likely to be, worked out from yours and the map\'s own rules. '
-                             'In team games, only the enemy side. Being tested.',
+        tk.Label(outer, text='Where their TC could be, from yours and the map\'s own rules. Dotted: the nearest and '
+                             'furthest it can be. Dashed: only a rough guess. Being tested.',
                  fg=FAINT, bg=INK, font=F_TINY, anchor='w', justify='left', wraplength=380).pack(fill='x', pady=(3, 0))
         apm_on = tk.BooleanVar(value=cfg.get('apm_live', False))
         Check(outer, text='Live APM, with a red arrow if it drops', variable=apm_on, fg=TXT, bg=INK,
@@ -14397,8 +14555,9 @@ def main():
                     st['me_num'] = mine_p.get('number') if mine_p is not None else None
                     st['apm_obj'] = None                          # a fresh count for this game
                     st['circle'] = None                           # where the map script puts each start
+                    st['my_civ'] = mine_p['civ'] if mine_p is not None else None      # its number, whatever a mod calls it
                     st['n_players'] = len(lob['players'])
-                    st['map_tiles'] = lob.get('size')                   # tiles across, for the ring's warning gap
+                    st['map_tiles'] = lob.get('size')                   # tiles across, to measure the minimap by
                     st['ally_colours'] = [pp.get('colour') for pp in lob['players'] if mine_p is not None and pp is not mine_p
                                           and mine_p.get('team', 0) > 1 and pp.get('team') == mine_p.get('team')]
                     try:
