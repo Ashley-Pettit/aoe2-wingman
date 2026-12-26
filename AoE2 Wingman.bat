@@ -12,7 +12,7 @@
 # Opponent openings: looks up your opponent's recent public games and reads how they opened in each.
 import os, sys, re, json, glob, time, zlib, struct, collections, threading, difflib, tempfile, io, shutil, math
 
-VERSION = 'v233'
+VERSION = 'v234'
 FROZEN = bool(getattr(sys, 'frozen', False))   # the Wingman.exe build: everything bundled, no pip, no .bat
 
 def clean_env():
@@ -1264,6 +1264,7 @@ class _Eval:
         self.herd_found = 0          # herd animals placed per player for you to find
         self.herd_owned = 0          # of the starting ones, those already yours (no 'found' message for these)
         self.herd_groups = []        # sizes of the herds you have to go and find (one 'found' message each)
+        self.herd_far = 0            # furthest from your TC the script puts any of your herd animals (tiles)
         self.cur = ''
         self.depth = 0
         self.circle = None           # (radius %, spread %) the script places player lands at
@@ -1350,7 +1351,7 @@ class _Eval:
                 self.base, i = self.val(toks, i + 1); continue
             if tl == 'create_object':
                 nm = toks[i + 1]
-                obj = dict(name=nm, oid=self.consts.get(nm), n=1, groups=None, pscale=False, mscale=False, gaia=False, every=False, maxd=None, file=self.cur)
+                obj = dict(name=nm, oid=self.consts.get(nm), n=1, groups=None, pscale=False, mscale=False, gaia=False, every=False, maxd=None, mind=None, grad=0, file=self.cur)
                 i += 2; continue
             if obj is not None:
                 if t == '}':
@@ -1363,6 +1364,13 @@ class _Eval:
                     elif obj['oid'] in HERD_IDS and obj['every']:
                         c = int(obj['n'] * (1 if obj['groups'] is None else obj['groups']))
                         if DEBUG_HERD: print('herd', obj)
+                        # how far out the furthest of them can be: the script's limit, or, when it only gives a
+                        # nearest distance ('find_closest'), that plus a tile or two for whatever's in the way
+                        if obj['gaia'] and c > 0 and (obj['maxd'] is not None or obj['mind'] is not None):
+                            try:
+                                d_ = float(obj['maxd']) if obj['maxd'] is not None else float(obj['mind']) + 2
+                                self.herd_far = max(self.herd_far, d_ + float(obj['grad'] or 0))
+                            except (TypeError, ValueError): pass
                         # yours at the start: owned outright, or dropped right by your Town Centre
                         if not obj['gaia']: self.herd_owned += c; self.herd_start += c
                         elif obj['file'] in START_FILES or (obj['maxd'] is not None and obj['maxd'] <= START_SIGHT): self.herd_start += c
@@ -1378,6 +1386,8 @@ class _Eval:
                 if tl == 'set_place_for_every_player': obj['every'] = True
                 if tl == 'set_gaia_object_only': obj['gaia'] = True
                 if tl == 'max_distance_to_players': obj['maxd'], i = self.val(toks, i + 1); continue
+                if tl == 'group_placement_radius': obj['grad'], i = self.val(toks, i + 1); continue
+                if tl == 'min_distance_to_players': obj['mind'], i = self.val(toks, i + 1); continue
             i += 1
         self.depth -= 1
         self.cur = prev_file
@@ -1387,6 +1397,23 @@ class _Eval:
 # right to about half a tile. In the 115 1v1s they were never more than 79 degrees off straight across the map from you.
 RING_SIDE = 85         # 1v1: degrees either side of straight across that the ring covers
 RING_VARIES = 2.5      # starts that vary by more than this (% of the map's width) get dotted limits as well
+
+def sheep_reach(inst, script, size, players):
+    """How far from your Town Centre the map script can put your starting sheep (or whatever herd animal the
+    map uses), in tiles: the furthest any of them can be, over a dozen goes of the script. None when it doesn't say.
+    This is the same for every game on the map, so it says nothing about where this game's sheep actually are."""
+    import random
+    if not (inst and script and size): return None
+    folder = os.path.join(inst, 'resources', '_common', 'drs', 'gamedata_x2')
+    path = os.path.join(folder, script)
+    if rms_tokens(path) is None: return None
+    far = 0.0
+    for k in range(12):
+        e = _Eval(folder, size, max(1, players), random.Random(k))
+        e.run(os.path.join(folder, 'random_map.def'))
+        e.run(path)
+        far = max(far, e.herd_far)
+    return far or None
 
 def circle_facts(inst, script, size, players):
     """Where the map script puts each player: (low %, high %, spread %, margin), or None when it doesn't say.
@@ -10410,6 +10437,32 @@ def main():
         'line': (2, '#f2e2a8', 6, 1, 0),                    # solid: this far out
         'rough': (2, '#f2e2a8', 5, 2, 1),                   # dashed: the map doesn't say, so it's only a guess off yours
         'limit': (2, '#c9b47c', 2, 1, 3)}                   # dotted: the nearest and furthest they can be
+    SHEEP_RING = '#e6edf5'                                  # the sheep ring: pale, dotted, so it never reads as the TC ring
+    def rings_wanted():
+        """Which rings are switched on: (where their TC could be, how far out your sheep can be)."""
+        c_ = load_settings_cached()
+        return (bool(c_.get('tc_orbit')), bool(c_.get('sheep_ring', True)))
+    def orbit_sheep(fit, tc, tiles):
+        """The sheep ring: round your own Town Centre, as far out as the map script ever puts your starting sheep
+        (the far pairs), so you know how wide to scout for them. The same on every game of this map: it says
+        nothing about where this game's sheep are. Drawn on the ring's window, and stays there (it isn't
+        taken away as you explore, the way the TC ring is)."""
+        c_ = orbit.get('canvas'); r_ = st.get('sheep_far')
+        if c_ is None or not r_: 
+            if not r_: log('sheep ring: the map script does not say how far out the sheep go, so none')
+            return
+        cx, cy, a, b = fit; px, py = tc
+        ra, rb = a * r_ * 2 ** 0.5 / tiles, b * r_ * 2 ** 0.5 / tiles      # tiles to minimap pixels (the map is a diamond)
+        n_ = max(40, int(math.pi * (ra + rb) / 3.0))
+        pts_ = [(px + ra * math.cos(2 * math.pi * i / n_), py + rb * math.sin(2 * math.pi * i / n_)) for i in range(n_ + 1)]
+        def on_map(x_, y_): return abs(x_ - cx) / a + abs(y_ - cy) / b <= 1.0
+        for i in range(0, n_, 2):                                      # dotted: every other piece
+            (x1, y1), (x2, y2) = pts_[i], pts_[i + 1]
+            if not (on_map(x1, y1) and on_map(x2, y2)): continue       # off the edge of the map: not drawn
+            e_ = c_.create_line(x1, y1, x2, y2, fill=ORBIT_EDGE, width=4, capstyle='round')
+            c_.create_line(x1, y1, x2, y2, fill=SHEEP_RING, width=2, capstyle='round')
+            c_.tag_lower(e_)
+        log('sheep ring: %.0f tiles round your TC (the furthest the map script puts your sheep)' % r_)
     def orbit_off():
         w_ = orbit.get('win'); orbit['win'] = None; orbit['game'] = None
         orbit['canvas'] = None; orbit['segs'] = []; orbit['hid'] = set(); orbit['going'] = set()
@@ -10695,9 +10748,11 @@ def main():
                     'script': 'the map script: %s' % (st.get('circle'),), 'yours': 'same as you',
                     'rough': "same as you, only a guess: the map script doesn't say"}[why_]))
                 def put():
-                    if st.get('last') == game and load_settings().get('tc_orbit'):
-                        orbit_show((x + bx, y + by, bw, bh), (cx, cy, a, b), tiles_, lines, arc_)
-                        orbit['fit'] = (x + bx, y + by, bw, bh)
+                    kinds_ = rings_wanted()
+                    if st.get('last') == game and any(kinds_):
+                        orbit_show((x + bx, y + by, bw, bh), (cx, cy, a, b), tiles_, lines if kinds_[0] else [], arc_)
+                        orbit['fit'] = (x + bx, y + by, bw, bh); orbit['kinds'] = kinds_
+                        if kinds_[1]: orbit_sheep((cx, cy, a, b), (px, py), tiles_)
                         log('tc ring: drawn' if orbit.get('win') is not None else 'tc ring: could not draw it')
                 root.after(0, put)
                 return
@@ -10717,7 +10772,7 @@ def main():
             bgr = np.frombuffer(raw, dtype=np.uint8).reshape(gh, gw, 4)[:, :, :3]
             seen_ = (bgr.max(axis=2) >= GROUND) & ~(bgr.min(axis=2) > 200)    # not black; not the camera box
             ours_ = np.zeros(seen_.shape, dtype=bool)                     # nor the ring's own lines
-            for c3_ in [ORBIT_EDGE] + [k_[1] for k_ in ORBIT_LOOK.values()]:
+            for c3_ in [ORBIT_EDGE, SHEEP_RING] + [k_[1] for k_ in ORBIT_LOOK.values()]:
                 rgb_ = np.array([int(c3_[j:j + 2], 16) for j in (5, 3, 1)], dtype=np.int16)
                 ours_ |= np.abs(bgr.astype(np.int16) - rgb_).sum(axis=2) <= 24
             now_ = set()
@@ -10768,18 +10823,19 @@ def main():
         """Only over the game: hidden whenever something else is in front, gone when the game ends."""
         try:
             w_ = orbit.get('win')
-            if not load_settings_cached().get('tc_orbit'): orbit['done'] = None    # switched on again later: look again
+            kinds_ = rings_wanted()
+            if not any(kinds_): orbit['done'] = None                 # switched on again later: look again
             if (w_ is None and st.get('last') and tcw.active and st.get('my_colour') is not None
                     and tcw.game_minutes(time.time()) < 12
-                    and load_settings_cached().get('tc_orbit') and orbit.get('searching') != st['last']
+                    and any(kinds_) and orbit.get('searching') != st['last']
                     and orbit.get('done') != st['last']):
                 orbit['searching'] = orbit['done'] = st['last']   # one search per game (or per switching it on)
                 threading.Thread(target=orbit_find, args=(st['my_colour'], st['last']), daemon=True).start()
             if w_ is not None and tcw.active and tcw.game_minutes(time.time()) >= 12:
                 orbit_snap(); log('tc ring: 12 minutes in, so it goes'); orbit_off(); w_ = None   # done == this game: not again
             if w_ is not None:
-                if st.get('last') != orbit.get('game') or not load_settings_cached().get('tc_orbit'):
-                    if not load_settings_cached().get('tc_orbit'): orbit['done'] = None   # on again: look again
+                if st.get('last') != orbit.get('game') or kinds_ != orbit.get('kinds'):
+                    if kinds_ != orbit.get('kinds'): orbit['done'] = None   # a ring switched on or off: draw them again
                     orbit_off()
                 else:
                     h_ = find_game_window()
@@ -12928,6 +12984,7 @@ def main():
         field('Opponent spotted')
         sc_on = tk.BooleanVar(value=cfg.get('scout_callout', False))
         orb_on = tk.BooleanVar(value=cfg.get('tc_orbit', False))
+        shp_on = tk.BooleanVar(value=cfg.get('sheep_ring', True))
         sp_on = tk.BooleanVar(value=cfg.get('scout_ping', True))
         for var, txt in ((sc_on, "Call out opponents ('Red found')"),
                          (sp_on, 'Ring the spot on the minimap as well')):
@@ -13045,6 +13102,9 @@ def main():
 
         field('Beta')
         Check(outer, text="Ring on the minimap where their TC could be", variable=orb_on, fg=TXT, bg=INK,
+              selectcolor=PANEL, activebackground=INK, activeforeground=GOLDD,
+              font=F_SMALL, anchor='w', highlightthickness=0).pack(fill='x')
+        Check(outer, text="Sheep ring on the minimap: how far out the map puts your sheep", variable=shp_on, fg=TXT, bg=INK,
               selectcolor=PANEL, activebackground=INK, activeforeground=GOLDD,
               font=F_SMALL, anchor='w', highlightthickness=0).pack(fill='x')
         tk.Label(outer, text='Where their TC could be, from yours and the map\'s own rules. Dotted: the nearest and '
@@ -13210,7 +13270,7 @@ def main():
             hb, hg, h20 = house_cfg()
             return {'house_bands': hb, 'house_grace': hg, 'house_cap20': h20,
                     'channel': ch.get().strip().lstrip('#'), 'webhook': wh.get().strip(), 'ai_key': ai_e.get().strip(),
-                    'tc_alert': bool(tc_on.get()), 'scout_callout': bool(sc_on.get()), 'tc_orbit': bool(orb_on.get()), 'apm_live': bool(apm_on.get()),
+                    'tc_alert': bool(tc_on.get()), 'scout_callout': bool(sc_on.get()), 'tc_orbit': bool(orb_on.get()), 'sheep_ring': bool(shp_on.get()), 'apm_live': bool(apm_on.get()),
                     'scout_ping': bool(sp_on.get()),
                     'concede_flag': bool(cf_on.get()), 'win_chance': bool(wc_on.get()),
                     'opp_openings': bool(oo_on.get()),
@@ -14555,6 +14615,7 @@ def main():
                     st['me_num'] = mine_p.get('number') if mine_p is not None else None
                     st['apm_obj'] = None                          # a fresh count for this game
                     st['circle'] = None                           # where the map script puts each start
+                    st['sheep_far'] = None                        # how far out it puts your sheep
                     st['my_civ'] = mine_p['civ'] if mine_p is not None else None      # its number, whatever a mod calls it
                     st['n_players'] = len(lob['players'])
                     st['map_tiles'] = lob.get('size')                   # tiles across, to measure the minimap by
@@ -14566,6 +14627,12 @@ def main():
                                                         lob.get('size'), len(lob['players']))
                     except Exception as e:
                         log('tc ring: could not read the map script: %r' % (e,))
+                    try:
+                        if lob['selected'] == lob['resolved'] and maps.get(lob['resolved']):   # never for a hidden map
+                            st['sheep_far'] = sheep_reach(INST[0], maps[lob['resolved']].get('script_filename'),
+                                                          lob.get('size'), len(lob['players']))
+                    except Exception as e:
+                        log('sheep ring: could not read the map script: %r' % (e,))
                     orbit_off()                                   # the ring comes back on its own once your start is found
                     scorew.reset(([mine_p['name']] + list(mine)) if mine_p else [],
                                  [p['name'] for p in lob['players'] if p is not mine_p], len(lob['players']),
